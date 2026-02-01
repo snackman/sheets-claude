@@ -1,0 +1,460 @@
+import { google, sheets_v4 } from 'googleapis';
+import { loadGlobalConfig, loadProjectConfig } from '../config.js';
+import { parseGVizResponse, GVizTable } from '../parser/gviz.js';
+
+export interface SheetTask {
+  rowIndex: number;
+  task: string;
+  taskHyperlink?: string;
+  stage: string;
+  priority: string;
+  due: string;
+  lead: string;
+  leadId: string;
+  notes: string;
+  tags: string;
+}
+
+export interface SheetColumn {
+  name: string;
+  index: number;
+}
+
+export class SheetsClient {
+  private sheets: sheets_v4.Sheets | null = null;
+  private sheetUrl: string;
+
+  constructor(sheetUrl?: string) {
+    const projectConfig = loadProjectConfig();
+    this.sheetUrl = sheetUrl || projectConfig?.sheet_url || '';
+
+    if (!this.sheetUrl) {
+      throw new Error('No sheet URL configured. Run "sheets-claude setup" or add .sheets-claude.json');
+    }
+  }
+
+  private async getClient(): Promise<sheets_v4.Sheets> {
+    if (this.sheets) {
+      return this.sheets;
+    }
+
+    const config = loadGlobalConfig();
+    if (!config.google?.serviceAccountKey) {
+      throw new Error('Google service account not configured. Run "sheets-claude setup"');
+    }
+
+    const auth = new google.auth.GoogleAuth({
+      credentials: config.google.serviceAccountKey as any,
+      scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+    });
+
+    this.sheets = google.sheets({ version: 'v4', auth });
+    return this.sheets;
+  }
+
+  // Extract spreadsheet ID from URL
+  private getSpreadsheetId(): string {
+    const match = this.sheetUrl.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+    if (!match) {
+      throw new Error(`Invalid Google Sheets URL: ${this.sheetUrl}`);
+    }
+    return match[1];
+  }
+
+  // Extract GID from URL (sheet tab ID)
+  private getGid(): string | null {
+    const match = this.sheetUrl.match(/gid=(\d+)/);
+    return match ? match[1] : null;
+  }
+
+  // Fetch data using GViz API (public sheets, no auth needed)
+  async fetchViaGViz(): Promise<GVizTable> {
+    const spreadsheetId = this.getSpreadsheetId();
+    const gid = this.getGid() || '0';
+
+    const gvizUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/gviz/tq?tqx=out:json&gid=${gid}`;
+
+    const response = await fetch(gvizUrl);
+    if (!response.ok) {
+      throw new Error(`Failed to fetch sheet data: ${response.status}`);
+    }
+
+    const text = await response.text();
+    return parseGVizResponse(text);
+  }
+
+  // Detect if we're in Google Sheets Tables mode and find the data start row
+  // Returns the 1-indexed row number where data actually starts in the sheet
+  async getDataStartRow(): Promise<number> {
+    const client = await this.getClient();
+    const spreadsheetId = this.getSpreadsheetId();
+    const gid = this.getGid();
+
+    // Get sheet metadata
+    const sheetInfo = await client.spreadsheets.get({
+      spreadsheetId,
+      fields: 'sheets.properties,sheets.data.rowData.values.formattedValue',
+      includeGridData: true,
+    });
+
+    // Find the right sheet by GID
+    let sheetData = sheetInfo.data.sheets?.[0];
+    if (gid && sheetInfo.data.sheets) {
+      const matchingSheet = sheetInfo.data.sheets.find(
+        s => s.properties?.sheetId?.toString() === gid
+      );
+      if (matchingSheet) sheetData = matchingSheet;
+    }
+
+    const rowData = sheetData?.data?.[0]?.rowData || [];
+
+    // Look for the header row (contains "Task" and "Stage" or "Status")
+    for (let ri = 0; ri < Math.min(rowData.length, 20); ri++) {
+      const values = rowData[ri]?.values || [];
+      const rowTexts = values.map((v: any) => (v?.formattedValue || '').toLowerCase().trim());
+
+      const hasTask = rowTexts.some((t: string) => t === 'task' || t === 'tasks');
+      const hasStage = rowTexts.some((t: string) => t === 'stage' || t === 'status');
+
+      if (hasTask && hasStage) {
+        // Header found at row ri (0-indexed), data starts at ri + 1
+        // Return 1-indexed: ri + 2
+        return ri + 2;
+      }
+    }
+
+    // Default: assume data starts at row 2 (header at row 1)
+    return 2;
+  }
+
+  // Fetch all tasks from the sheet
+  async getTasks(): Promise<SheetTask[]> {
+    const table = await this.fetchViaGViz();
+
+    // Find column indices by header names (case-insensitive)
+    const columns = this.findColumns(table);
+
+    // Check if we're in Tables mode (columns found via fallback, meaning no header row in GViz data)
+    // In Tables mode, GViz row 0 = first data row, which may not be sheet row 1
+    const isTablesMode = columns.task !== -1 && this.isTablesModeDetected(table);
+    let dataStartRow = 1; // Default: GViz row 0 = sheet row 1
+
+    if (isTablesMode) {
+      try {
+        // Get actual data start row from Sheets API
+        dataStartRow = await this.getDataStartRow();
+      } catch (e) {
+        // Fallback if Sheets API fails (no auth configured)
+        console.error('[SheetsClient] Could not detect data start row:', e);
+        dataStartRow = 1;
+      }
+    }
+
+    const tasks: SheetTask[] = [];
+
+    for (let rowIdx = 0; rowIdx < table.rows.length; rowIdx++) {
+      const row = table.rows[rowIdx];
+
+      // Get cell value helper
+      const getValue = (colIdx: number): string => {
+        if (colIdx < 0 || colIdx >= row.c.length) return '';
+        const cell = row.c[colIdx];
+        if (!cell) return '';
+        return cell.f || (cell.v !== null ? String(cell.v) : '');
+      };
+
+      // Get hyperlink if present
+      const getHyperlink = (colIdx: number): string | undefined => {
+        if (colIdx < 0 || colIdx >= row.c.length) return undefined;
+        const cell = row.c[colIdx];
+        // GViz sometimes includes hyperlinks in formatted value or we need to check the v field
+        return undefined; // Will be enhanced when we detect hyperlinks
+      };
+
+      const taskValue = getValue(columns.task);
+      const stage = getValue(columns.stage).toLowerCase();
+
+      // Skip empty rows or header rows
+      if (!taskValue || taskValue.toLowerCase() === 'task') {
+        continue;
+      }
+
+      // Calculate actual sheet row: GViz row index + data start row
+      const actualSheetRow = rowIdx + dataStartRow;
+
+      tasks.push({
+        rowIndex: actualSheetRow,
+        task: taskValue,
+        taskHyperlink: getHyperlink(columns.task),
+        stage: stage,
+        priority: getValue(columns.priority),
+        due: getValue(columns.due),
+        lead: getValue(columns.lead),
+        leadId: getValue(columns.leadId),
+        notes: getValue(columns.notes),
+        tags: getValue(columns.tags),
+      });
+    }
+
+    return tasks;
+  }
+
+  // Detect if GViz data is from a Google Sheets Table (no header row in rows array)
+  private isTablesModeDetected(table: GVizTable): boolean {
+    // In Tables mode, the first row of data is actual task data, not headers
+    // Check if table.cols labels are concatenated (sign of Tables mode)
+    if (table.cols.length > 0) {
+      const firstLabel = table.cols[0].label || '';
+      // Tables mode labels are long concatenated strings with multiple values
+      if (firstLabel.length > 50 && firstLabel.includes(' ')) {
+        return true;
+      }
+    }
+
+    // Also check if first row looks like data (has priority-like values in first column)
+    if (table.rows.length > 0 && table.rows[0].c) {
+      const firstCell = table.rows[0].c[0];
+      const val = (firstCell?.f || firstCell?.v || '').toString().toLowerCase();
+      // Priority patterns
+      if (val.match(/^\d+\.\s*(top|high|medium|low|urgent)/i) || val.match(/^p[1-4]$/i)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  // Find column indices using anchor-based detection (like the onboarding project)
+  private findColumns(table: GVizTable): Record<string, number> {
+    const columns: Record<string, number> = {
+      task: -1,
+      stage: -1,
+      priority: -1,
+      due: -1,
+      lead: -1,
+      leadId: -1,
+      notes: -1,
+      tags: -1,
+    };
+
+    // Map of possible header names to our normalized column names
+    // Order matters! leadId should be checked before lead to avoid false matches
+    const headerMappings: [string, string[]][] = [
+      ['task', ['task', 'tasks', 'title', 'name', 'description', 'item']],
+      ['stage', ['stage', 'status', 'state']],
+      ['priority', ['priority', 'pri', 'p', 'importance']],
+      ['due', ['due', 'due date', 'deadline', 'date']],
+      ['leadId', ['lead id', 'leadid', 'member id', 'memberid', '# lead']], // Check before 'lead'
+      ['lead', ['lead', 'owner', 'assignee', 'assigned', 'responsible']],
+      ['notes', ['notes', 'note', 'comments', 'comment', 'details']],
+      ['tags', ['tags', 'tag', 'labels', 'label', 'category', 'categories', 'type']],
+    ];
+
+    const rows = table.rows || [];
+
+    // Helper to get cell value
+    const getCellText = (cell: any): string => {
+      if (!cell) return '';
+      if (cell.f !== undefined && cell.f !== null) return String(cell.f);
+      if (cell.v !== undefined && cell.v !== null) return String(cell.v);
+      return '';
+    };
+
+    // Phase 1: Find the "Tasks" anchor
+    let tasksAnchorRow = -1;
+    for (let ri = 0; ri < rows.length; ri++) {
+      const rowCells = rows[ri]?.c || [];
+      for (let ci = 0; ci < rowCells.length; ci++) {
+        const val = getCellText(rowCells[ci]).toLowerCase().trim();
+        if (val === 'tasks' || val === 'task') {
+          tasksAnchorRow = ri;
+          break;
+        }
+      }
+      if (tasksAnchorRow !== -1) break;
+    }
+
+    // Phase 2: Find header row within a few rows of the anchor
+    const searchStartRow = tasksAnchorRow !== -1 ? tasksAnchorRow : 0;
+    const searchEndRow = Math.min(searchStartRow + 10, rows.length);
+
+    for (let ri = searchStartRow; ri < searchEndRow; ri++) {
+      const row = rows[ri]?.c || [];
+      const rowVals = row.map((c: any) => getCellText(c).toLowerCase().trim());
+
+      // Look for key headers
+      let taskIdx = -1;
+      let stageIdx = -1;
+
+      for (let ci = 0; ci < rowVals.length; ci++) {
+        const val = rowVals[ci];
+        if (taskIdx === -1 && (val === 'task' || val === 'tasks')) taskIdx = ci;
+        if (stageIdx === -1 && (val === 'stage' || val === 'status')) stageIdx = ci;
+      }
+
+      // If we found task + stage, this is the header row
+      if (taskIdx !== -1 && stageIdx !== -1) {
+        // Debug: console.log(`[SheetsClient] Found header row at ${ri}. Headers: ${rowVals.slice(0, 10).join(' | ')}`);
+
+        // Map all columns - process in order to handle leadId before lead
+        for (let ci = 0; ci < rowVals.length; ci++) {
+          const val = rowVals[ci];
+          for (const [colName, possibleHeaders] of headerMappings) {
+            if (columns[colName] === -1) {
+              for (const header of possibleHeaders) {
+                // Use exact match or contains, but be careful with lead/leadId
+                if (val === header || (colName !== 'lead' && val.includes(header))) {
+                  columns[colName] = ci;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        // Fallback: If leadId not found but we have stage and lead, infer leadId position
+        // This handles Google Sheets Tables where the header cell might be empty in GViz
+        if (columns.leadId === -1 && columns.stage !== -1 && columns.lead !== -1) {
+          // leadId is typically between stage and lead, or one column before lead
+          const inferredLeadIdCol = columns.stage + 1;
+          if (inferredLeadIdCol < columns.lead) {
+            columns.leadId = inferredLeadIdCol;
+            // Debug: console.log(`[SheetsClient] Inferred leadId at column ${inferredLeadIdCol} (between stage and lead)`);
+          }
+        }
+
+        // Debug: console.log(`[SheetsClient] Column mapping:`, columns);
+        break;
+      }
+    }
+
+    // Fallback: Try using table.cols if anchor-based detection failed
+    if (columns.task === -1) {
+      const headerRow = table.cols;
+      for (let i = 0; i < headerRow.length; i++) {
+        const header = (headerRow[i].label || '').toLowerCase().trim();
+        for (const [colName, possibleHeaders] of headerMappings) {
+          if (possibleHeaders.includes(header) && columns[colName] === -1) {
+            columns[colName] = i;
+          }
+        }
+      }
+    }
+
+    // Fallback 2: Handle Google Sheets Tables where headers get concatenated with data
+    // The label may look like "Discord Bot: Incoming Site: Priority 0. Top 0. Top..."
+    // We need to find the header keyword within the label
+    //
+    // Google Sheets Tables cause GViz API to concatenate:
+    //   1. Metadata rows above the table (e.g., "Discord Bot:", "Incoming Site:")
+    //   2. The actual header name (e.g., "Priority", "Stage", "Task")
+    //   3. Data values from that column (e.g., "0. Top", "1. High", "Doing", "To Do")
+    // The table.rows array contains ONLY data rows (no header row).
+    if (columns.task === -1) {
+      const headerRow = table.cols;
+      const assignedColumns = new Set<number>(); // Track assigned columns to prevent double-matching
+
+      for (let i = 0; i < headerRow.length; i++) {
+        if (assignedColumns.has(i)) continue; // Column already assigned
+
+        const label = (headerRow[i].label || '').toLowerCase();
+
+        // Check headers in order of specificity (headerMappings has leadId before lead, etc.)
+        for (const [colName, possibleHeaders] of headerMappings) {
+          if (columns[colName] !== -1) continue; // Already found this header type
+
+          let matched = false;
+          for (const header of possibleHeaders) {
+            // Use word boundary regex to find standalone header words
+            // This handles labels like "Lead ID 123 456" matching "lead id" but not just "lead"
+            const headerPattern = new RegExp(`\\b${header.replace(/\s+/g, '\\s+')}\\b`, 'i');
+            if (headerPattern.test(label)) {
+              columns[colName] = i;
+              assignedColumns.add(i);
+              matched = true;
+              break;
+            }
+          }
+          if (matched) break; // Column assigned, move to next column
+        }
+      }
+    }
+
+    return columns;
+  }
+
+  // Update a cell value using Sheets API
+  async updateCell(rowIndex: number, column: string, value: string): Promise<void> {
+    const client = await this.getClient();
+    const spreadsheetId = this.getSpreadsheetId();
+
+    // Get sheet name from GID
+    const sheetInfo = await client.spreadsheets.get({
+      spreadsheetId,
+      fields: 'sheets.properties',
+    });
+
+    const gid = this.getGid();
+    let sheetName = 'Sheet1';
+
+    if (gid && sheetInfo.data.sheets) {
+      const sheet = sheetInfo.data.sheets.find(
+        s => s.properties?.sheetId?.toString() === gid
+      );
+      if (sheet?.properties?.title) {
+        sheetName = sheet.properties.title;
+      }
+    }
+
+    // Find column letter from column name
+    const table = await this.fetchViaGViz();
+    const columns = this.findColumns(table);
+    const colIndex = columns[column];
+
+    if (colIndex < 0) {
+      throw new Error(`Column "${column}" not found in sheet. Available columns: ${JSON.stringify(columns)}`);
+    }
+
+    const colLetter = this.columnIndexToLetter(colIndex);
+    const range = `${sheetName}!${colLetter}${rowIndex}`;
+
+    await client.spreadsheets.values.update({
+      spreadsheetId,
+      range,
+      valueInputOption: 'USER_ENTERED',
+      requestBody: {
+        values: [[value]],
+      },
+    });
+  }
+
+  // Convert column index to letter (0 = A, 1 = B, etc.)
+  private columnIndexToLetter(index: number): string {
+    let letter = '';
+    while (index >= 0) {
+      letter = String.fromCharCode((index % 26) + 65) + letter;
+      index = Math.floor(index / 26) - 1;
+    }
+    return letter;
+  }
+
+  // Update task stage
+  async updateTaskStage(rowIndex: number, stage: string): Promise<void> {
+    await this.updateCell(rowIndex, 'stage', stage);
+  }
+
+  // Update task lead ID
+  async updateTaskLeadId(rowIndex: number, leadId: string): Promise<void> {
+    await this.updateCell(rowIndex, 'leadId', leadId);
+  }
+
+  // Append to task notes
+  async appendTaskNotes(rowIndex: number, note: string): Promise<void> {
+    const tasks = await this.getTasks();
+    const task = tasks.find(t => t.rowIndex === rowIndex);
+    const existingNotes = task?.notes || '';
+    const newNotes = existingNotes
+      ? `${existingNotes}\n${new Date().toISOString().split('T')[0]}: ${note}`
+      : `${new Date().toISOString().split('T')[0]}: ${note}`;
+    await this.updateCell(rowIndex, 'notes', newNotes);
+  }
+}

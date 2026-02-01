@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(timeout 2 node:*)",
+      "Bash(curl:*)",
+      "Bash(timeout 15 node:*)",
+      "Bash(tasklist:*)",
+      "Bash(findstr:*)",
+      "Bash(node dist/cli.js daemon:*)",
+      "Bash(node dist/index.js daemon:*)"
+    ]
+  }
+}
