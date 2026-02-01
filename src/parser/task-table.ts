@@ -214,6 +214,7 @@ function findColumnsFromColsArray(
 ): Record<string, number> {
   const columns: Record<string, number> = {};
 
+  // First pass: exact label matching
   for (const [key, possibleNames] of DEFAULT_COLUMN_MAPPINGS) {
     const configKey = `${key}Column` as keyof TaskTableConfig;
     const configuredName = config?.[configKey];
@@ -237,6 +238,43 @@ function findColumnsFromColsArray(
 
     if (columns[key] === undefined) {
       columns[key] = -1;
+    }
+  }
+
+  // Second pass: Tables mode fallback - search for keywords in concatenated labels
+  // Google Sheets Tables cause labels to be concatenated with metadata + header + data values
+  if (columns.task === -1 || columns.stage === -1) {
+    const assignedColumns = new Set<number>();
+
+    // Mark already-found columns
+    for (const key of COLUMN_KEYS) {
+      if (columns[key] !== -1) {
+        assignedColumns.add(columns[key]);
+      }
+    }
+
+    for (let i = 0; i < table.cols.length; i++) {
+      if (assignedColumns.has(i)) continue;
+
+      const label = (table.cols[i].label || '').toLowerCase();
+
+      // Check headers in specificity order (leadId before lead, etc.)
+      for (const [colName, possibleHeaders] of DEFAULT_COLUMN_MAPPINGS) {
+        if (columns[colName] !== -1) continue;
+
+        let matched = false;
+        for (const header of possibleHeaders) {
+          // Use word boundary regex for accurate matching
+          const headerPattern = new RegExp(`\\b${header.replace(/\s+/g, '\\s+')}\\b`, 'i');
+          if (headerPattern.test(label)) {
+            columns[colName] = i;
+            assignedColumns.add(i);
+            matched = true;
+            break;
+          }
+        }
+        if (matched) break;
+      }
     }
   }
 
