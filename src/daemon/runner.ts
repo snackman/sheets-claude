@@ -163,6 +163,14 @@ export class Daemon {
     state.updateCurrentTask({ status: 'starting' });
     await this.telegram.sendMessage(`🚀 Starting approved task...`);
 
+    // Look up the actual row number by TaskID
+    const rowIndex = await this.sheets.findRowByTaskId(task.id);
+    if (!rowIndex) {
+      await this.telegram.sendMessage(`❌ Could not find row for TaskID "${task.id}". The task may need a TaskID assigned.`);
+      state.clearCurrentTask();
+      return;
+    }
+
     const branchName = this.createBranchName(task);
     const worktreePath = this.getWorktreePath(branchName);
     let worktreeCreated = false;
@@ -172,12 +180,12 @@ export class Daemon {
       await this.telegram.sendMessage(`🌿 Creating branch: \`${branchName}\``);
 
       // Update sheet to "Doing"
-      await this.sheets.updateTaskStage(task.rowIndex, 'Doing');
+      await this.sheets.updateTaskStage(rowIndex, 'Doing');
 
       const globalConfig = loadGlobalConfig();
       if (globalConfig.memberId) {
         try {
-          await this.sheets.updateTaskLeadId(task.rowIndex, globalConfig.memberId);
+          await this.sheets.updateTaskLeadId(rowIndex, globalConfig.memberId);
         } catch (e) {
           // Lead ID column might not exist - log but continue
           console.warn(`[Daemon] Could not update Lead ID: ${e instanceof Error ? e.message : e}`);
@@ -225,9 +233,9 @@ export class Daemon {
         const markAsStuck = await this.waitForStuckDecision();
 
         if (markAsStuck) {
-          await this.sheets.updateTaskStage(task.rowIndex, 'Stuck');
+          await this.sheets.updateTaskStage(rowIndex, 'Stuck');
           await this.sheets.appendTaskNotes(
-            task.rowIndex,
+            rowIndex,
             `[Auto] Clarification needed:\n${clarification}`
           );
           await this.telegram.sendMessage(`📌 Task marked as Stuck with questions in Notes.`);
@@ -260,7 +268,7 @@ export class Daemon {
       const previewUrl = deployment?.url || this.preview.generateVercelPreviewUrl(branchName);
 
       // Update sheet to "Review" stage
-      await this.sheets.updateTaskStage(task.rowIndex, 'Review');
+      await this.sheets.updateTaskStage(rowIndex, 'Review');
 
       // Notify - but DON'T wait for approval (move to next task immediately)
       await this.telegram.sendMessage(
@@ -276,8 +284,8 @@ export class Daemon {
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       await this.telegram.sendMessage(`❌ Task failed: ${msg}`);
-      await this.sheets.updateTaskStage(task.rowIndex, 'todo');
-      await this.sheets.appendTaskNotes(task.rowIndex, `Failed: ${msg}`);
+      await this.sheets.updateTaskStage(rowIndex, 'todo');
+      await this.sheets.appendTaskNotes(rowIndex, `Failed: ${msg}`);
     } finally {
       // Clean up worktree
       if (worktreeCreated) {

@@ -58,7 +58,7 @@ Stage values are auto-normalized (e.g., "done" → "Done", "todo" → "To Do")`,
     properties: {
       task_id: {
         type: 'string',
-        description: 'The task ID or row index to update',
+        description: 'The TaskID (UUID) to update',
       },
       stage: {
         type: 'string',
@@ -132,19 +132,32 @@ export async function handleUpdateTaskStatus(
       };
     }
 
+    // Look up the actual row number by TaskID
+    const rowIndex = await sheetsClient.findRowByTaskId(task.id);
+    if (!rowIndex) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Error: Could not find row for TaskID "${task.id}". The task may need a TaskID assigned.`,
+          },
+        ],
+      };
+    }
+
     const updates: string[] = [];
     let finalStage = task.stage;
 
     // Update stage if provided
     if (input.stage) {
       finalStage = normalizeStage(input.stage);
-      await sheetsClient.updateTaskStage(task.rowIndex, finalStage);
+      await sheetsClient.updateTaskStage(rowIndex, finalStage);
       updates.push(`Stage: ${task.stage} → ${finalStage}`);
     }
 
     // Append notes if provided
     if (input.notes) {
-      await sheetsClient.appendTaskNotes(task.rowIndex, input.notes);
+      await sheetsClient.appendTaskNotes(rowIndex, input.notes);
       updates.push(`Notes: Added "${input.notes.substring(0, 50)}${input.notes.length > 50 ? '...' : ''}"`);
     }
 
@@ -165,7 +178,6 @@ export async function handleUpdateTaskStatus(
     output += JSON.stringify(
       {
         task_id: task.id,
-        row_index: task.rowIndex,
         task: task.task,
         stage: finalStage,
         notes_added: input.notes || null,

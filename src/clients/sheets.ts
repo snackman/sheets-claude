@@ -179,8 +179,18 @@ export class SheetsClient {
         continue;
       }
 
-      // Calculate actual sheet row: GViz row index + data start row
-      const actualSheetRow = rowIdx + dataStartRow;
+      // Get actual sheet row number:
+      // 1. Prefer rowId column (contains =ROW() formula result) - most accurate
+      // 2. Fall back to calculating from GViz index + data start row
+      let actualSheetRow: number;
+      const rowIdValue = getValue(columns.rowId);
+      if (rowIdValue && !isNaN(parseInt(rowIdValue, 10))) {
+        // Use the =ROW() formula result from the rowId/TaskID column
+        actualSheetRow = parseInt(rowIdValue, 10);
+      } else {
+        // Fallback: calculate from GViz index (may be incorrect with Tables filtering)
+        actualSheetRow = rowIdx + dataStartRow;
+      }
 
       tasks.push({
         rowIndex: actualSheetRow,
@@ -235,6 +245,7 @@ export class SheetsClient {
       leadId: -1,
       notes: -1,
       tags: -1,
+      rowId: -1, // For =ROW() formula column to get actual sheet row numbers
     };
 
     // Map of possible header names to our normalized column names
@@ -248,6 +259,9 @@ export class SheetsClient {
       ['lead', ['lead', 'owner', 'assignee', 'assigned', 'responsible']],
       ['notes', ['notes', 'note', 'comments', 'comment', 'details']],
       ['tags', ['tags', 'tag', 'labels', 'label', 'category', 'categories', 'type']],
+      // rowId column should contain =ROW() formula to get actual sheet row numbers
+      // This is essential for Google Sheets Tables mode where GViz row indices don't match sheet rows
+      ['rowId', ['taskid', 'task id', 'rowid', 'row id', 'row', 'id', '#']],
     ];
 
     const rows = table.rows || [];
@@ -456,5 +470,188 @@ export class SheetsClient {
       ? `${existingNotes}\n${new Date().toISOString().split('T')[0]}: ${note}`
       : `${new Date().toISOString().split('T')[0]}: ${note}`;
     await this.updateCell(rowIndex, 'notes', newNotes);
+  }
+
+  /**
+   * Generate a pizza-themed TaskID to avoid collision with GAS UUIDs
+   * Format: {pizza-word}-{random-number}
+   * Examples: pepperoni-42069, mozzarella-1337, margherita-8008
+   */
+  private generateTaskId(): string {
+    const pizzaWords = [
+      'pepperoni', 'mozzarella', 'margherita', 'marinara', 'calzone',
+      'stromboli', 'sicilian', 'neapolitan', 'capricciosa', 'diavola',
+      'quattro-formaggi', 'prosciutto', 'funghi', 'napoletana', 'romana',
+      'buffalo', 'burrata', 'anchovy', 'artichoke', 'arugula',
+      'basil', 'bellpepper', 'blackolive', 'capers', 'garlic',
+      'jalapeno', 'mushroom', 'olive', 'onion', 'oregano',
+      'parmesan', 'pineapple', 'ricotta', 'salami', 'sausage',
+      'spinach', 'tomato', 'truffle', 'zucchini', 'forno',
+      'brick-oven', 'woodfired', 'deep-dish', 'thin-crust', 'stuffed-crust',
+      'slice', 'pie', 'pizzaiolo', 'dough', 'crust',
+    ];
+
+    const word = pizzaWords[Math.floor(Math.random() * pizzaWords.length)];
+    const num = Math.floor(Math.random() * 90000) + 10000; // 5-digit number
+
+    return `${word}-${num}`;
+  }
+
+  /**
+   * Populate missing TaskIDs in the sheet
+   * Uses Sheets API directly to get accurate row numbers
+   * Returns the number of TaskIDs added
+   */
+  async populateMissingTaskIds(): Promise<{ added: number; rows: number[] }> {
+    const client = await this.getClient();
+    const spreadsheetId = this.getSpreadsheetId();
+    const gid = this.getGid();
+
+    // Get sheet metadata to find sheet name
+    const sheetInfo = await client.spreadsheets.get({
+      spreadsheetId,
+      fields: 'sheets.properties',
+    });
+
+    let sheetName = 'Sheet1';
+    if (gid && sheetInfo.data.sheets) {
+      const sheet = sheetInfo.data.sheets.find(
+        s => s.properties?.sheetId?.toString() === gid
+      );
+      if (sheet?.properties?.title) {
+        sheetName = sheet.properties.title;
+      }
+    }
+
+    // Find the TaskID and Task column indices
+    const table = await this.fetchViaGViz();
+    const columns = this.findColumns(table);
+
+    if (columns.rowId === -1) {
+      throw new Error('TaskID column not found. Add a column named "TaskID", "Row", or "ID" to your sheet.');
+    }
+
+    if (columns.task === -1) {
+      throw new Error('Task column not found.');
+    }
+
+    const taskIdColLetter = this.columnIndexToLetter(columns.rowId);
+    const taskColLetter = this.columnIndexToLetter(columns.task);
+
+    // Read Task and TaskID columns separately using Sheets API
+    // This gives us actual row numbers that work with Tables mode
+    const taskRange = `${sheetName}!${taskColLetter}:${taskColLetter}`;
+    const taskIdRange = `${sheetName}!${taskIdColLetter}:${taskIdColLetter}`;
+
+    const [taskResponse, taskIdResponse] = await Promise.all([
+      client.spreadsheets.values.get({ spreadsheetId, range: taskRange }),
+      client.spreadsheets.values.get({ spreadsheetId, range: taskIdRange }),
+    ]);
+
+    const taskValues = taskResponse.data.values || [];
+    const taskIdValues = taskIdResponse.data.values || [];
+    const rowsToUpdate: { row: number; taskId: string }[] = [];
+
+    // Find rows where Task has content but TaskID is empty
+    const maxRows = Math.max(taskValues.length, taskIdValues.length);
+
+    for (let i = 0; i < maxRows; i++) {
+      const taskValue = (taskValues[i]?.[0] || '').toString().trim();
+      const taskIdValue = (taskIdValues[i]?.[0] || '').toString().trim();
+
+      // Skip if no task content
+      if (!taskValue) continue;
+
+      // Skip header rows
+      const taskLower = taskValue.toLowerCase();
+      if (taskLower === 'task' || taskLower === 'tasks' || taskLower === 'title' || taskLower === 'priority') continue;
+
+      // Skip if TaskID already exists
+      if (taskIdValue) continue;
+
+      // Row number is i + 1 (1-indexed)
+      const rowNum = i + 1;
+      rowsToUpdate.push({
+        row: rowNum,
+        taskId: this.generateTaskId(),
+      });
+    }
+
+    if (rowsToUpdate.length === 0) {
+      return { added: 0, rows: [] };
+    }
+
+    // Write TaskIDs to the sheet
+    const requests = rowsToUpdate.map(({ row, taskId }) => ({
+      range: `${sheetName}!${taskIdColLetter}${row}`,
+      values: [[taskId]],
+    }));
+
+    await client.spreadsheets.values.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        valueInputOption: 'RAW',
+        data: requests,
+      },
+    });
+
+    return {
+      added: rowsToUpdate.length,
+      rows: rowsToUpdate.map(r => r.row),
+    };
+  }
+
+  /**
+   * Find a task by its TaskID (UUID) and return its actual row number
+   * This is more reliable than using GViz row indices
+   */
+  async findRowByTaskId(taskId: string): Promise<number | null> {
+    const client = await this.getClient();
+    const spreadsheetId = this.getSpreadsheetId();
+    const gid = this.getGid();
+
+    // Get sheet name
+    const sheetInfo = await client.spreadsheets.get({
+      spreadsheetId,
+      fields: 'sheets.properties',
+    });
+
+    let sheetName = 'Sheet1';
+    if (gid && sheetInfo.data.sheets) {
+      const sheet = sheetInfo.data.sheets.find(
+        s => s.properties?.sheetId?.toString() === gid
+      );
+      if (sheet?.properties?.title) {
+        sheetName = sheet.properties.title;
+      }
+    }
+
+    // Find TaskID column
+    const table = await this.fetchViaGViz();
+    const columns = this.findColumns(table);
+
+    if (columns.rowId === -1) {
+      return null;
+    }
+
+    const taskIdColLetter = this.columnIndexToLetter(columns.rowId);
+
+    // Read TaskID column
+    const range = `${sheetName}!${taskIdColLetter}:${taskIdColLetter}`;
+    const response = await client.spreadsheets.values.get({
+      spreadsheetId,
+      range,
+    });
+
+    const values = response.data.values || [];
+
+    for (let i = 0; i < values.length; i++) {
+      const cellValue = (values[i]?.[0] || '').toString().trim();
+      if (cellValue === taskId) {
+        return i + 1; // 1-indexed row number
+      }
+    }
+
+    return null;
   }
 }

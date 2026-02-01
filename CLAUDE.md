@@ -96,6 +96,29 @@ Check that your sheet has:
 - Standard header names: `task`, `stage`, `priority`, `due`, `lead id`, `lead`, `notes`, `tags`
 - Headers in a single row immediately above data
 
+### TaskID System (IMPORTANT)
+
+**Problem:** With Tables + filtering, GViz row indices don't correspond to actual sheet rows. The API returns filtered rows in order, but doesn't tell you their original row numbers.
+
+**Solution:** The `TaskID` column stores a unique pizza-themed identifier for each task. When `get_project_tasks` runs, it automatically generates TaskIDs for any rows that have a Task but no TaskID.
+
+**TaskID Format:**
+- **sheets-claude generated:** `{pizza-word}-{5-digit-number}` (e.g., `pepperoni-42069`, `mozzarella-13579`)
+- **Google Apps Script generated:** Standard UUID (e.g., `36370069-e20b-46cb-9b20-667649ac582b`)
+
+The pizza-themed format prevents collisions with UUIDs from the google-apps-scripts TaskSync system and makes IDs fun and memorable.
+
+**How it works:**
+1. When fetching tasks, sheets-claude auto-populates empty TaskID cells with pizza slugs
+2. When updating tasks, it looks up the actual row number via Sheets API using the TaskID
+3. This bypasses the GViz row indexing issues entirely
+
+**Supported column names:** `taskid`, `task id`, `rowid`, `row id`, `row`, `id`, `#`
+
+**Finding tasks:** Tasks can be found by:
+- TaskID (e.g., `pepperoni-42069` or `xxx-xxx-xxx-xxx`)
+- Partial task name match
+
 ## Tools
 
 - `get_project_tasks` - Fetch and parse all tasks from configured sheet

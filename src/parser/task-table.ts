@@ -7,8 +7,7 @@ import {
 } from './gviz.js';
 
 export interface ParsedTask {
-  id: string;
-  rowIndex: number;
+  id: string;           // TaskID from sheet (UUID like "sc-xxx" or "xxx-xxx-xxx") - primary identifier
   task: string;
   taskHyperlink?: string;
   stage: string;
@@ -44,6 +43,9 @@ const DEFAULT_COLUMN_MAPPINGS: [string, string[]][] = [
   ['lead', ['lead', 'owner', 'assignee', 'assigned', 'responsible', 'who']],
   ['notes', ['notes', 'note', 'comments', 'comment', 'details', 'info']],
   ['tags', ['tags', 'tag', 'labels', 'label', 'category', 'categories', 'type']],
+  // rowId column should contain =ROW() formula to get actual sheet row numbers
+  // This is essential for Google Sheets Tables mode where GViz row indices don't match sheet rows
+  ['rowId', ['taskid', 'task id', 'rowid', 'row id', 'row', 'id', '#']],
 ];
 
 // Helper to get all column keys
@@ -363,19 +365,6 @@ function parseTags(tagStr: string): string[] {
     .filter(t => t.length > 0);
 }
 
-/**
- * Generate a task ID from row index and task name
- */
-function generateTaskId(rowIndex: number, taskName: string): string {
-  // Create a slug from the task name
-  const slug = taskName
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .substring(0, 30);
-
-  return `${rowIndex}-${slug}`;
-}
 
 /**
  * Parse a GViz table into structured tasks
@@ -459,9 +448,15 @@ export function parseTaskTable(
     const tags = getValue('tags');
     const stage = getValue('stage').toLowerCase();
 
+    // Get TaskID from the sheet (UUID format like "sc-xxx" or GAS-generated UUID)
+    const taskIdValue = getValue('rowId');
+
+    // Use TaskID as the primary identifier
+    // If no TaskID exists, generate a temporary slug (will be replaced when TaskID is auto-populated)
+    const taskId = taskIdValue || `temp-${rowIdx}-${taskValue.substring(0, 20).replace(/[^a-z0-9]/gi, '-').toLowerCase()}`;
+
     tasks.push({
-      id: generateTaskId(rowIdx + 1, taskValue),
-      rowIndex: rowIdx + 1, // 1-indexed for Sheets API
+      id: taskId, // TaskID from sheet (UUID) or temporary slug
       task: taskValue,
       taskHyperlink: extractHyperlink(getCell('task')) || undefined,
       stage: stage,
@@ -516,25 +511,15 @@ export function getInProgressTasks(tasks: ParsedTask[]): ParsedTask[] {
 }
 
 /**
- * Find a task by its ID or row index
+ * Find a task by its TaskID (UUID) or partial task name
  */
 export function findTask(
   tasks: ParsedTask[],
-  identifier: string | number
+  identifier: string
 ): ParsedTask | undefined {
-  if (typeof identifier === 'number') {
-    return tasks.find(t => t.rowIndex === identifier);
-  }
-
-  // Try as task ID first
+  // Try as TaskID first (exact match)
   let task = tasks.find(t => t.id === identifier);
   if (task) return task;
-
-  // Try as row index string
-  const rowNum = parseInt(identifier, 10);
-  if (!isNaN(rowNum)) {
-    return tasks.find(t => t.rowIndex === rowNum);
-  }
 
   // Try as partial task name match
   const lower = identifier.toLowerCase();

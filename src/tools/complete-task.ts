@@ -104,6 +104,19 @@ export async function handleCompleteTask(
       };
     }
 
+    // Look up the actual row number by TaskID
+    const rowIndex = await sheetsClient.findRowByTaskId(task.id);
+    if (!rowIndex) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Error: Could not find row for TaskID "${task.id}". The task may need a TaskID assigned.`,
+          },
+        ],
+      };
+    }
+
     // Initialize clients
     const github = new GitHubClient();
     const preview = new PreviewClient();
@@ -178,7 +191,7 @@ export async function handleCompleteTask(
 
     // Add note to sheet
     await sheetsClient.appendTaskNotes(
-      task.rowIndex,
+      rowIndex,
       `PR created: #${pr.number}${previewUrl ? ` | Preview: ${previewUrl}` : ''}`
     );
 
@@ -230,7 +243,6 @@ export async function handleCompleteTask(
     output += JSON.stringify(
       {
         task_id: task.id,
-        row_index: task.rowIndex,
         task: task.task,
         branch: branchName,
         commit: commitSha,

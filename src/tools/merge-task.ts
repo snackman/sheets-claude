@@ -87,6 +87,19 @@ export async function handleMergeTask(
       };
     }
 
+    // Look up the actual row number by TaskID
+    const rowIndex = await sheetsClient.findRowByTaskId(task.id);
+    if (!rowIndex) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Error: Could not find row for TaskID "${task.id}". The task may need a TaskID assigned.`,
+          },
+        ],
+      };
+    }
+
     // Initialize GitHub client
     const github = new GitHubClient();
 
@@ -108,11 +121,11 @@ export async function handleMergeTask(
     await github.mergePullRequest(input.pr_number, input.merge_method);
 
     // Update sheet: set stage to "done"
-    await sheetsClient.updateTaskStage(task.rowIndex, 'done');
+    await sheetsClient.updateTaskStage(rowIndex, 'done');
 
     // Add completion note
     await sheetsClient.appendTaskNotes(
-      task.rowIndex,
+      rowIndex,
       `Completed. PR #${input.pr_number} merged.`
     );
 
@@ -166,7 +179,6 @@ export async function handleMergeTask(
     output += JSON.stringify(
       {
         task_id: task.id,
-        row_index: task.rowIndex,
         task: task.task,
         pr_number: input.pr_number,
         merge_method: input.merge_method,

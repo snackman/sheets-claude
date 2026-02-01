@@ -153,15 +153,28 @@ export async function handleStartTask(
       }
     }
 
+    // Look up the actual row number by TaskID
+    const rowIndex = await sheetsClient.findRowByTaskId(task.id);
+    if (!rowIndex) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Error: Could not find row for TaskID "${task.id}". The task may need a TaskID assigned.`,
+          },
+        ],
+      };
+    }
+
     // Update sheet: set stage to "doing" and lead ID if provided
-    await sheetsClient.updateTaskStage(task.rowIndex, 'doing');
+    await sheetsClient.updateTaskStage(rowIndex, 'doing');
 
     if (memberId) {
-      await sheetsClient.updateTaskLeadId(task.rowIndex, memberId);
+      await sheetsClient.updateTaskLeadId(rowIndex, memberId);
     }
 
     // Add note about starting
-    await sheetsClient.appendTaskNotes(task.rowIndex, `Started work on branch: ${branchName}`);
+    await sheetsClient.appendTaskNotes(rowIndex, `Started work on branch: ${branchName}`);
 
     // Update Telegram state if available
     if (telegramBot) {
@@ -213,7 +226,6 @@ export async function handleStartTask(
     output += JSON.stringify(
       {
         task_id: task.id,
-        row_index: task.rowIndex,
         task: task.task,
         branch: branchName,
         stage: 'doing',

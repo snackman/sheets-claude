@@ -112,14 +112,27 @@ export async function handleGetProjectTasks(
 
   try {
     const sheetsClient = new SheetsClient(sheetUrl);
+
+    // Auto-populate missing TaskIDs before fetching tasks
+    // This ensures all tasks have stable identifiers for updates
+    try {
+      const { added, rows } = await sheetsClient.populateMissingTaskIds();
+      if (added > 0) {
+        console.error(`[get_project_tasks] Generated ${added} TaskIDs for rows: ${rows.join(', ')}`);
+      }
+    } catch (e) {
+      // Non-fatal: continue even if we can't populate TaskIDs (might not have write access)
+      console.error(`[get_project_tasks] Could not auto-populate TaskIDs: ${e}`);
+    }
+
     const table = await sheetsClient.fetchViaGViz();
     let tasks = parseTaskTable(table);
 
-    // Filter by stage
+    // Filter by stage - exclude done and skip by default
     if (!input.include_done) {
       tasks = tasks.filter(t => {
         const stage = t.stage.toLowerCase();
-        return !['done', 'completed', 'finished', 'closed'].includes(stage);
+        return !['done', 'completed', 'finished', 'closed', 'skip', 'skipped'].includes(stage);
       });
     }
 
@@ -186,8 +199,7 @@ export async function handleGetProjectTasks(
     output += '```json\n';
     output += JSON.stringify(
       prioritizedTasks.map(t => ({
-        id: t.id,
-        rowIndex: t.rowIndex,
+        id: t.id,  // TaskID (UUID like "sc-xxx" or "xxx-xxx-xxx")
         task: t.task,
         stage: t.stage,
         priority: t.priority,
