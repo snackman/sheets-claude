@@ -116,3 +116,16 @@ After changes, restart the MCP server:
 ```
 /mcp restart sheets-claude
 ```
+
+## Testing the Daemon
+
+1. Start daemon: `npm start daemon`
+2. Approve a task via Telegram
+3. Watch Claude work, answer questions via `/1 answer`
+4. Review preview URL when ready
+5. `/merge <n>` to complete
+
+## Future Work
+
+- **Session persistence** - Resume tasks across daemon restarts
+- **End-to-end testing** - Full integration test with real task
