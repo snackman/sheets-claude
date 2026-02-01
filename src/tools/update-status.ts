@@ -3,15 +3,56 @@ import { SheetsClient } from '../clients/sheets.js';
 import { parseTaskTable, findTask } from '../parser/task-table.js';
 import { loadProjectConfig } from '../config.js';
 
+// Standard stage values (maps input variations to canonical form)
+const STAGE_MAPPINGS: Record<string, string> = {
+  // Done variations
+  'done': 'Done',
+  'complete': 'Done',
+  'completed': 'Done',
+  'finished': 'Done',
+  // To Do variations
+  'todo': 'To Do',
+  'to do': 'To Do',
+  'to-do': 'To Do',
+  'pending': 'To Do',
+  // Doing variations
+  'doing': 'Doing',
+  'in progress': 'Doing',
+  'in-progress': 'Doing',
+  'wip': 'Doing',
+  'working': 'Doing',
+  // Skip variations
+  'skip': 'Skip',
+  'skipped': 'Skip',
+  'wont do': 'Skip',
+  "won't do": 'Skip',
+  'cancelled': 'Skip',
+  'canceled': 'Skip',
+  // Stuck variations
+  'stuck': 'Stuck',
+  'blocked': 'Stuck',
+  'waiting': 'Stuck',
+  'on hold': 'Stuck',
+};
+
+/**
+ * Normalize stage value to match dropdown options
+ */
+function normalizeStage(stage: string): string {
+  const lower = stage.toLowerCase().trim();
+  return STAGE_MAPPINGS[lower] || stage; // Return original if no mapping found
+}
+
 // Tool definition for MCP
 export const updateTaskStatusTool = {
   name: 'update_task_status',
   description: `Manually update a task's status in the Google Sheet.
 
 Use this to:
-- Update a task's stage (todo, doing, done, etc.)
+- Update a task's stage (To Do, Doing, Done, Skip, Stuck)
 - Add notes to a task
-- Mark a task as blocked or cancelled`,
+
+Stage values are auto-normalized (e.g., "done" → "Done", "todo" → "To Do")`,
   inputSchema: {
     type: 'object' as const,
     properties: {
@@ -21,7 +62,7 @@ Use this to:
       },
       stage: {
         type: 'string',
-        description: 'New stage value (e.g., "todo", "doing", "done", "blocked")',
+        description: 'New stage: To Do, Doing, Done, Skip, or Stuck (auto-normalized)',
       },
       notes: {
         type: 'string',
@@ -92,11 +133,13 @@ export async function handleUpdateTaskStatus(
     }
 
     const updates: string[] = [];
+    let finalStage = task.stage;
 
     // Update stage if provided
     if (input.stage) {
-      await sheetsClient.updateTaskStage(task.rowIndex, input.stage);
-      updates.push(`Stage: ${task.stage} → ${input.stage}`);
+      finalStage = normalizeStage(input.stage);
+      await sheetsClient.updateTaskStage(task.rowIndex, finalStage);
+      updates.push(`Stage: ${task.stage} → ${finalStage}`);
     }
 
     // Append notes if provided
@@ -124,7 +167,7 @@ export async function handleUpdateTaskStatus(
         task_id: task.id,
         row_index: task.rowIndex,
         task: task.task,
-        stage: input.stage || task.stage,
+        stage: finalStage,
         notes_added: input.notes || null,
         updated_at: new Date().toISOString(),
       },
