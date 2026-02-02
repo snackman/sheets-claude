@@ -115,8 +115,14 @@ export async function handleGetProjectTasks(
 
     // Auto-populate missing TaskIDs before fetching tasks
     // This ensures all tasks have stable identifiers for updates
+    // If TaskID column doesn't exist, it will be created automatically
+    let taskIdColumnCreated = false;
     try {
-      const { added, rows } = await sheetsClient.populateMissingTaskIds();
+      const { added, rows, columnCreated } = await sheetsClient.populateMissingTaskIds();
+      taskIdColumnCreated = columnCreated || false;
+      if (columnCreated) {
+        console.error(`[get_project_tasks] Created TaskID column in sheet`);
+      }
       if (added > 0) {
         console.error(`[get_project_tasks] Generated ${added} TaskIDs for rows: ${rows.join(', ')}`);
       }

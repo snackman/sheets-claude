@@ -11,6 +11,7 @@ import { startTaskTool, handleStartTask } from './tools/start-task.js';
 import { completeTaskTool, handleCompleteTask } from './tools/complete-task.js';
 import { mergeTaskTool, handleMergeTask } from './tools/merge-task.js';
 import { updateTaskStatusTool, handleUpdateTaskStatus } from './tools/update-status.js';
+import { createTaskTool, handleCreateTask } from './tools/create-task.js';
 import { TelegramBot } from './telegram/bot.js';
 import { loadGlobalConfig } from './config.js';
 
@@ -45,6 +46,7 @@ export class SheetsClaude {
           completeTaskTool,
           mergeTaskTool,
           updateTaskStatusTool,
+          createTaskTool,
         ],
       };
     });
@@ -67,6 +69,8 @@ export class SheetsClaude {
             return await handleMergeTask(args, this.telegramBot);
           case 'update_task_status':
             return await handleUpdateTaskStatus(args);
+          case 'create_task':
+            return await handleCreateTask(args);
           default:
             return {
               content: [

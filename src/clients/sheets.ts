@@ -259,9 +259,8 @@ export class SheetsClient {
       ['lead', ['lead', 'owner', 'assignee', 'assigned', 'responsible']],
       ['notes', ['notes', 'note', 'comments', 'comment', 'details']],
       ['tags', ['tags', 'tag', 'labels', 'label', 'category', 'categories', 'type']],
-      // rowId column should contain =ROW() formula to get actual sheet row numbers
-      // This is essential for Google Sheets Tables mode where GViz row indices don't match sheet rows
-      ['rowId', ['taskid', 'task id', 'rowid', 'row id', 'row', 'id', '#']],
+      // TaskID column for unique task identifiers
+      ['rowId', ['taskid']],
     ];
 
     const rows = table.rows || [];
@@ -500,9 +499,203 @@ export class SheetsClient {
   /**
    * Populate missing TaskIDs in the sheet
    * Uses Sheets API directly to get accurate row numbers
-   * Returns the number of TaskIDs added
+   * If TaskID column doesn't exist, creates it automatically
+   * Returns the number of TaskIDs added and whether column was created
    */
-  async populateMissingTaskIds(): Promise<{ added: number; rows: number[] }> {
+  async populateMissingTaskIds(): Promise<{ added: number; rows: number[]; columnCreated?: boolean }> {
+    const client = await this.getClient();
+    const spreadsheetId = this.getSpreadsheetId();
+    const gid = this.getGid();
+
+    // Get sheet metadata to find sheet name and ID
+    const sheetInfo = await client.spreadsheets.get({
+      spreadsheetId,
+      fields: 'sheets.properties',
+    });
+
+    let sheetName = 'Sheet1';
+    let sheetId = 0;
+    if (gid && sheetInfo.data.sheets) {
+      const sheet = sheetInfo.data.sheets.find(
+        s => s.properties?.sheetId?.toString() === gid
+      );
+      if (sheet?.properties?.title) {
+        sheetName = sheet.properties.title;
+      }
+      if (sheet?.properties?.sheetId !== undefined && sheet.properties.sheetId !== null) {
+        sheetId = sheet.properties.sheetId;
+      }
+    }
+
+    // Find the TaskID and Task column indices
+    let table = await this.fetchViaGViz();
+    let columns = this.findColumns(table);
+
+    if (columns.task === -1) {
+      throw new Error('Task column not found.');
+    }
+
+    let columnCreated = false;
+
+    // If TaskID column doesn't exist, create it
+    if (columns.rowId === -1) {
+      // Insert a new column at position 0 (before all other columns)
+      await client.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          requests: [
+            {
+              insertDimension: {
+                range: {
+                  sheetId: sheetId,
+                  dimension: 'COLUMNS',
+                  startIndex: 0,
+                  endIndex: 1,
+                },
+                inheritFromBefore: false,
+              },
+            },
+          ],
+        },
+      });
+
+      // Find the Tasks table header row to add the "TaskID" header
+      const taskColLetter = this.columnIndexToLetter(columns.task + 1); // +1 because we inserted a column
+      const taskRange = `${sheetName}!${taskColLetter}:${taskColLetter}`;
+      const taskResponse = await client.spreadsheets.values.get({
+        spreadsheetId,
+        range: taskRange,
+      });
+      const taskValues = taskResponse.data.values || [];
+
+      // Find header row (contains "Task" or "Tasks")
+      let headerRowNum = 1; // Default to row 1
+      for (let i = 0; i < taskValues.length; i++) {
+        const val = (taskValues[i]?.[0] || '').toString().trim().toLowerCase();
+        if (val === 'task' || val === 'tasks') {
+          headerRowNum = i + 1; // 1-indexed
+          break;
+        }
+      }
+
+      // Write "TaskID" header to the new column
+      await client.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${sheetName}!A${headerRowNum}`,
+        valueInputOption: 'RAW',
+        requestBody: {
+          values: [['TaskID']],
+        },
+      });
+
+      columnCreated = true;
+
+      // Re-fetch table data with the new column
+      table = await this.fetchViaGViz();
+      columns = this.findColumns(table);
+
+      // Verify the column was created
+      if (columns.rowId === -1) {
+        throw new Error('Failed to create TaskID column.');
+      }
+    }
+
+    const taskIdColLetter = this.columnIndexToLetter(columns.rowId);
+    const taskColLetter = this.columnIndexToLetter(columns.task);
+
+    // Read Task and TaskID columns separately using Sheets API
+    // This gives us actual row numbers that work with Tables mode
+    const taskRange = `${sheetName}!${taskColLetter}:${taskColLetter}`;
+    const taskIdRange = `${sheetName}!${taskIdColLetter}:${taskIdColLetter}`;
+
+    const [taskResponse, taskIdResponse] = await Promise.all([
+      client.spreadsheets.values.get({ spreadsheetId, range: taskRange }),
+      client.spreadsheets.values.get({ spreadsheetId, range: taskIdRange }),
+    ]);
+
+    const taskValues = taskResponse.data.values || [];
+    const taskIdValues = taskIdResponse.data.values || [];
+    const rowsToUpdate: { row: number; taskId: string }[] = [];
+
+    // Find the Tasks table header row first
+    // This is needed because the sheet may have multiple tables (Members, Goals, Tasks)
+    // and we only want to add TaskIDs to the Tasks table, not other tables
+    let tasksHeaderIndex = -1;
+    for (let i = 0; i < taskValues.length; i++) {
+      const val = (taskValues[i]?.[0] || '').toString().trim().toLowerCase();
+      if (val === 'task' || val === 'tasks') {
+        tasksHeaderIndex = i;
+        break;
+      }
+    }
+
+    // Only process rows AFTER the Tasks header
+    // If no header found, start from 0 (legacy behavior for simple sheets)
+    const startIndex = tasksHeaderIndex !== -1 ? tasksHeaderIndex + 1 : 0;
+    const maxRows = Math.max(taskValues.length, taskIdValues.length);
+
+    for (let i = startIndex; i < maxRows; i++) {
+      const taskValue = (taskValues[i]?.[0] || '').toString().trim();
+      const taskIdValue = (taskIdValues[i]?.[0] || '').toString().trim();
+
+      // Skip if no task content
+      if (!taskValue) continue;
+
+      // Skip header rows (redundant but safe)
+      const taskLower = taskValue.toLowerCase();
+      if (taskLower === 'task' || taskLower === 'tasks' || taskLower === 'title' || taskLower === 'priority') continue;
+
+      // Skip if TaskID already exists
+      if (taskIdValue) continue;
+
+      // Row number is i + 1 (1-indexed)
+      const rowNum = i + 1;
+      rowsToUpdate.push({
+        row: rowNum,
+        taskId: this.generateTaskId(),
+      });
+    }
+
+    if (rowsToUpdate.length === 0) {
+      return { added: 0, rows: [], columnCreated };
+    }
+
+    // Write TaskIDs to the sheet
+    const requests = rowsToUpdate.map(({ row, taskId }) => ({
+      range: `${sheetName}!${taskIdColLetter}${row}`,
+      values: [[taskId]],
+    }));
+
+    await client.spreadsheets.values.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        valueInputOption: 'RAW',
+        data: requests,
+      },
+    });
+
+    return {
+      added: rowsToUpdate.length,
+      rows: rowsToUpdate.map(r => r.row),
+      columnCreated,
+    };
+  }
+
+  /**
+   * Append a new row to the Tasks table in the sheet
+   * Returns the row number of the newly added row
+   */
+  async appendTaskRow(taskData: {
+    taskId: string;
+    task: string;
+    stage?: string;
+    priority?: string;
+    due?: string;
+    lead?: string;
+    leadId?: string;
+    notes?: string;
+    tags?: string;
+  }): Promise<{ rowNumber: number; taskId: string }> {
     const client = await this.getClient();
     const spreadsheetId = this.getSpreadsheetId();
     const gid = this.getGid();
@@ -523,82 +716,175 @@ export class SheetsClient {
       }
     }
 
-    // Find the TaskID and Task column indices
+    // Find column indices
     const table = await this.fetchViaGViz();
     const columns = this.findColumns(table);
 
-    if (columns.rowId === -1) {
-      throw new Error('TaskID column not found. Add a column named "TaskID", "Row", or "ID" to your sheet.');
-    }
-
+    // Check required columns exist
     if (columns.task === -1) {
-      throw new Error('Task column not found.');
+      throw new Error('Task column not found in sheet.');
     }
 
-    const taskIdColLetter = this.columnIndexToLetter(columns.rowId);
+    // Find the last row with data to determine where to append
+    // We need to find the Tasks table specifically
     const taskColLetter = this.columnIndexToLetter(columns.task);
-
-    // Read Task and TaskID columns separately using Sheets API
-    // This gives us actual row numbers that work with Tables mode
     const taskRange = `${sheetName}!${taskColLetter}:${taskColLetter}`;
-    const taskIdRange = `${sheetName}!${taskIdColLetter}:${taskIdColLetter}`;
 
-    const [taskResponse, taskIdResponse] = await Promise.all([
-      client.spreadsheets.values.get({ spreadsheetId, range: taskRange }),
-      client.spreadsheets.values.get({ spreadsheetId, range: taskIdRange }),
-    ]);
+    const taskResponse = await client.spreadsheets.values.get({
+      spreadsheetId,
+      range: taskRange,
+    });
 
     const taskValues = taskResponse.data.values || [];
-    const taskIdValues = taskIdResponse.data.values || [];
-    const rowsToUpdate: { row: number; taskId: string }[] = [];
 
-    // Find rows where Task has content but TaskID is empty
-    const maxRows = Math.max(taskValues.length, taskIdValues.length);
+    // Find the Tasks header row and the last data row
+    let tasksHeaderIndex = -1;
+    let lastDataRow = -1;
 
-    for (let i = 0; i < maxRows; i++) {
-      const taskValue = (taskValues[i]?.[0] || '').toString().trim();
-      const taskIdValue = (taskIdValues[i]?.[0] || '').toString().trim();
+    for (let i = 0; i < taskValues.length; i++) {
+      const val = (taskValues[i]?.[0] || '').toString().trim().toLowerCase();
+      if (val === 'task' || val === 'tasks') {
+        tasksHeaderIndex = i;
+      }
+      // If we're after the Tasks header and have a value, update lastDataRow
+      if (tasksHeaderIndex !== -1 && i > tasksHeaderIndex) {
+        const cellVal = (taskValues[i]?.[0] || '').toString().trim();
+        // Stop if we hit another section header
+        if (cellVal.toLowerCase() === 'crew members' ||
+            cellVal.toLowerCase() === 'about the crew' ||
+            cellVal.toLowerCase() === 'members') {
+          break;
+        }
+        if (cellVal) {
+          lastDataRow = i;
+        }
+      }
+    }
 
-      // Skip if no task content
-      if (!taskValue) continue;
+    // Insert the new row right after the header row (inside the table boundaries)
+    // This ensures the row is part of the Google Sheets Table and inherits dropdowns
+    // New tasks will appear at the top of the task list
+    const insertAtRow = tasksHeaderIndex; // 0-indexed header position
 
-      // Skip header rows
-      const taskLower = taskValue.toLowerCase();
-      if (taskLower === 'task' || taskLower === 'tasks' || taskLower === 'title' || taskLower === 'priority') continue;
+    // The new row number (1-indexed) will be header row + 2
+    // (header is at tasksHeaderIndex+1 in 1-indexed, new row goes right after)
+    const newRowNumber = tasksHeaderIndex + 2;
 
-      // Skip if TaskID already exists
-      if (taskIdValue) continue;
+    // Get the sheet ID for the batchUpdate request
+    const sheetId = gid ? parseInt(gid, 10) : 0;
 
-      // Row number is i + 1 (1-indexed)
-      const rowNum = i + 1;
-      rowsToUpdate.push({
-        row: rowNum,
-        taskId: this.generateTaskId(),
+    // Insert a new row right after the header (inside the table)
+    // This keeps the new row within the Google Sheets Table boundaries
+    await client.spreadsheets.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        requests: [
+          {
+            insertDimension: {
+              range: {
+                sheetId: sheetId,
+                dimension: 'ROWS',
+                startIndex: insertAtRow + 1, // Insert right after header row (0-indexed)
+                endIndex: insertAtRow + 2,   // Insert 1 row
+              },
+              inheritFromBefore: true, // Inherit formatting from the row above
+            },
+          },
+        ],
+      },
+    });
+
+    // Copy data validation from the row below (first data row) to maintain Table structure
+    // The insertDimension inherits formatting but NOT data validation (dropdowns)
+    // Since we inserted after header, the row below us has the dropdowns
+    const sourceRowIndex = insertAtRow + 2; // 0-indexed: the row that was pushed down (has dropdowns)
+    const targetRowIndex = insertAtRow + 1; // 0-indexed: the row we just inserted
+
+    // Get data validation from source row
+    const dvResponse = await client.spreadsheets.get({
+      spreadsheetId,
+      ranges: [`${sheetName}!${sourceRowIndex + 1}:${sourceRowIndex + 1}`], // 1-indexed for range
+      fields: 'sheets.data.rowData.values.dataValidation',
+    });
+
+    const sourceRowData = dvResponse.data.sheets?.[0]?.data?.[0]?.rowData?.[0]?.values || [];
+
+    // Build requests to copy data validation to new row
+    const dvRequests: any[] = [];
+    sourceRowData.forEach((cell: any, colIndex: number) => {
+      if (cell?.dataValidation) {
+        dvRequests.push({
+          setDataValidation: {
+            range: {
+              sheetId: sheetId,
+              startRowIndex: targetRowIndex,
+              endRowIndex: targetRowIndex + 1,
+              startColumnIndex: colIndex,
+              endColumnIndex: colIndex + 1,
+            },
+            rule: cell.dataValidation,
+          },
+        });
+      }
+    });
+
+    // Apply data validation to the new row if any was found
+    if (dvRequests.length > 0) {
+      await client.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: { requests: dvRequests },
       });
     }
 
-    if (rowsToUpdate.length === 0) {
-      return { added: 0, rows: [] };
-    }
+    // Build the row data - create an array with values at the correct column positions
+    const maxColIndex = Math.max(
+      columns.task,
+      columns.stage,
+      columns.priority,
+      columns.due,
+      columns.lead,
+      columns.leadId,
+      columns.notes,
+      columns.tags,
+      columns.rowId
+    );
 
-    // Write TaskIDs to the sheet
-    const requests = rowsToUpdate.map(({ row, taskId }) => ({
-      range: `${sheetName}!${taskIdColLetter}${row}`,
-      values: [[taskId]],
-    }));
+    const rowData: (string | null)[] = new Array(maxColIndex + 1).fill(null);
 
-    await client.spreadsheets.values.batchUpdate({
+    // Set values at their column positions
+    if (columns.task !== -1) rowData[columns.task] = taskData.task;
+    if (columns.stage !== -1) rowData[columns.stage] = taskData.stage || '';
+    if (columns.priority !== -1) rowData[columns.priority] = taskData.priority || '';
+    if (columns.due !== -1) rowData[columns.due] = taskData.due || '';
+    if (columns.lead !== -1) rowData[columns.lead] = taskData.lead || '';
+    if (columns.leadId !== -1) rowData[columns.leadId] = taskData.leadId || '';
+    if (columns.notes !== -1) rowData[columns.notes] = taskData.notes || '';
+    if (columns.tags !== -1) rowData[columns.tags] = taskData.tags || '';
+    if (columns.rowId !== -1) rowData[columns.rowId] = taskData.taskId;
+
+    // Write data to the newly inserted row
+    const writeRange = `${sheetName}!A${newRowNumber}`;
+
+    await client.spreadsheets.values.update({
       spreadsheetId,
+      range: writeRange,
+      valueInputOption: 'USER_ENTERED',
       requestBody: {
-        valueInputOption: 'RAW',
-        data: requests,
+        values: [rowData.map(v => v ?? '')],
       },
     });
 
     return {
-      added: rowsToUpdate.length,
-      rows: rowsToUpdate.map(r => r.row),
+      rowNumber: newRowNumber,
+      taskId: taskData.taskId,
     };
+  }
+
+  /**
+   * Generate a pizza-themed TaskID (public method for external use)
+   */
+  public createTaskId(): string {
+    return this.generateTaskId();
   }
 
   /**
