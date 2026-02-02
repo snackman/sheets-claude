@@ -539,7 +539,12 @@ export class SheetsClient {
 
     // If TaskID column doesn't exist, create it
     if (columns.rowId === -1) {
-      // Insert a new column at position 0 (before all other columns)
+      // Find the rightmost column used in the Tasks table
+      const usedColumnIndices = Object.values(columns).filter(idx => idx >= 0);
+      const maxColumnIndex = Math.max(...usedColumnIndices, 0);
+      const newColumnIndex = maxColumnIndex + 1; // Insert after the last used column
+
+      // Insert a new column after the last used column
       await client.spreadsheets.batchUpdate({
         spreadsheetId,
         requestBody: {
@@ -549,10 +554,10 @@ export class SheetsClient {
                 range: {
                   sheetId: sheetId,
                   dimension: 'COLUMNS',
-                  startIndex: 0,
-                  endIndex: 1,
+                  startIndex: newColumnIndex,
+                  endIndex: newColumnIndex + 1,
                 },
-                inheritFromBefore: false,
+                inheritFromBefore: true,
               },
             },
           ],
@@ -560,7 +565,7 @@ export class SheetsClient {
       });
 
       // Find the Tasks table header row to add the "TaskID" header
-      const taskColLetter = this.columnIndexToLetter(columns.task + 1); // +1 because we inserted a column
+      const taskColLetter = this.columnIndexToLetter(columns.task);
       const taskRange = `${sheetName}!${taskColLetter}:${taskColLetter}`;
       const taskResponse = await client.spreadsheets.values.get({
         spreadsheetId,
@@ -578,10 +583,11 @@ export class SheetsClient {
         }
       }
 
-      // Write "TaskID" header to the new column
+      // Write "TaskID" header to the new column (at the right side of the table)
+      const newColLetter = this.columnIndexToLetter(newColumnIndex);
       await client.spreadsheets.values.update({
         spreadsheetId,
-        range: `${sheetName}!A${headerRowNum}`,
+        range: `${sheetName}!${newColLetter}${headerRowNum}`,
         valueInputOption: 'RAW',
         requestBody: {
           values: [['TaskID']],
