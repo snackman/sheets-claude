@@ -36,3 +36,9 @@ coverage/
 # Config files with secrets (don't commit these!)
 # The actual config is in ~/.sheets-claude/
 config.local.json
+
+# Project-specific config (contains your sheet URL)
+.sheets-claude.json
+
+# Local Claude state
+.claude/

@@ -3,16 +3,14 @@ import { SheetsClient } from '../clients/sheets.js';
 import { parseTaskTable, findTask } from '../parser/task-table.js';
 import { loadProjectConfig } from '../config.js';
 
+// Canonical stage values matching Google Sheets dropdown options
+export const CANONICAL_STAGES = ['To Do', 'Doing', 'Stuck', 'Test', 'Done', 'Skip'] as const;
+
 // Standard stage values (maps input variations to canonical form)
-const STAGE_MAPPINGS: Record<string, string> = {
-  // Done variations
-  'done': 'Done',
-  'complete': 'Done',
-  'completed': 'Done',
-  'finished': 'Done',
+export const STAGE_MAPPINGS: Record<string, string> = {
   // To Do variations
-  'todo': 'To Do',
   'to do': 'To Do',
+  'todo': 'To Do',
   'to-do': 'To Do',
   'pending': 'To Do',
   // Doing variations
@@ -21,6 +19,21 @@ const STAGE_MAPPINGS: Record<string, string> = {
   'in-progress': 'Doing',
   'wip': 'Doing',
   'working': 'Doing',
+  // Stuck variations
+  'stuck': 'Stuck',
+  'blocked': 'Stuck',
+  'waiting': 'Stuck',
+  'on hold': 'Stuck',
+  // Test variations
+  'test': 'Test',
+  'testing': 'Test',
+  'review': 'Test',
+  'qa': 'Test',
+  // Done variations
+  'done': 'Done',
+  'complete': 'Done',
+  'completed': 'Done',
+  'finished': 'Done',
   // Skip variations
   'skip': 'Skip',
   'skipped': 'Skip',
@@ -28,17 +41,12 @@ const STAGE_MAPPINGS: Record<string, string> = {
   "won't do": 'Skip',
   'cancelled': 'Skip',
   'canceled': 'Skip',
-  // Stuck variations
-  'stuck': 'Stuck',
-  'blocked': 'Stuck',
-  'waiting': 'Stuck',
-  'on hold': 'Stuck',
 };
 
 /**
- * Normalize stage value to match dropdown options
+ * Normalize stage value to match Google Sheets dropdown options
  */
-function normalizeStage(stage: string): string {
+export function normalizeStage(stage: string): string {
   const lower = stage.toLowerCase().trim();
   return STAGE_MAPPINGS[lower] || stage; // Return original if no mapping found
 }
@@ -49,10 +57,10 @@ export const updateTaskStatusTool = {
   description: `Manually update a task's status in the Google Sheet.
 
 Use this to:
-- Update a task's stage (To Do, Doing, Done, Skip, Stuck)
+- Update a task's stage (To Do, Doing, Stuck, Test, Done, Skip)
 - Add notes to a task
 
-Stage values are auto-normalized (e.g., "done" → "Done", "todo" → "To Do")`,
+Stage values are auto-normalized (e.g., "done" → "Done", "todo" → "To Do", "blocked" → "Stuck")`,
   inputSchema: {
     type: 'object' as const,
     properties: {
@@ -62,7 +70,7 @@ Stage values are auto-normalized (e.g., "done" → "Done", "todo" → "To Do")`,
       },
       stage: {
         type: 'string',
-        description: 'New stage: To Do, Doing, Done, Skip, or Stuck (auto-normalized)',
+        description: 'New stage: To Do, Doing, Stuck, Test, Done, or Skip (auto-normalized)',
       },
       notes: {
         type: 'string',

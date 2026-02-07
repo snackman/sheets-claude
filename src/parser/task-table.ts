@@ -43,9 +43,8 @@ const DEFAULT_COLUMN_MAPPINGS: [string, string[]][] = [
   ['lead', ['lead', 'owner', 'assignee', 'assigned', 'responsible', 'who']],
   ['notes', ['notes', 'note', 'comments', 'comment', 'details', 'info']],
   ['tags', ['tags', 'tag', 'labels', 'label', 'category', 'categories', 'type']],
-  // rowId column should contain =ROW() formula to get actual sheet row numbers
-  // This is essential for Google Sheets Tables mode where GViz row indices don't match sheet rows
-  ['rowId', ['taskid', 'task id', 'rowid', 'row id', 'row', 'id', '#']],
+  // TaskID column for unique task identifiers
+  ['rowId', ['taskid']],
 ];
 
 // Helper to get all column keys
@@ -446,7 +445,7 @@ export function parseTaskTable(
     const priority = getValue('priority');
     const due = getValue('due');
     const tags = getValue('tags');
-    const stage = getValue('stage').toLowerCase();
+    const stage = getValue('stage');
 
     // Get TaskID from the sheet (UUID format like "sc-xxx" or GAS-generated UUID)
     const taskIdValue = getValue('rowId');
@@ -492,13 +491,17 @@ export function filterTasksByStage(
 export function getTodoTasks(tasks: ParsedTask[]): ParsedTask[] {
   const doneStages = ['done', 'completed', 'finished', 'closed'];
   const inProgressStages = ['doing', 'in progress', 'in-progress', 'wip'];
-  const blockedStages = ['stuck', 'blocked', 'waiting', 'on hold', 'needs info', 'review', 'test', 'skip'];
+  const blockedStages = ['stuck', 'blocked', 'waiting', 'on hold'];
+  const testStages = ['test', 'testing', 'review', 'qa'];
+  const skipStages = ['skip', 'skipped'];
 
   return tasks.filter(t => {
     const stage = t.stage.toLowerCase();
     return !doneStages.includes(stage) &&
            !inProgressStages.includes(stage) &&
-           !blockedStages.includes(stage);
+           !blockedStages.includes(stage) &&
+           !testStages.includes(stage) &&
+           !skipStages.includes(stage);
   });
 }
 

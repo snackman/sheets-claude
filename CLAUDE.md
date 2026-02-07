@@ -4,7 +4,7 @@ Daemon that picks tasks from Google Sheets, executes them via Claude Code, and c
 
 ## Tech Stack
 - **Runtime**: Node.js 18+ / TypeScript (ES2022, NodeNext modules)
-- **Framework**: MCP (Model Context Protocol) server
+- **Interface**: CLI tool (globally installed via npm link)
 - **Telegram**: grammY bot framework
 - **Google**: googleapis for Sheets access
 - **GitHub**: Octokit for PRs and branches
@@ -14,7 +14,7 @@ Daemon that picks tasks from Google Sheets, executes them via Claude Code, and c
 
 1. Configure Google service account in `~/.sheets-claude/config.json`
 2. Add `.sheets-claude.json` to project root with `sheet_url`
-3. Register MCP server: `claude mcp add sheets-claude -- node /path/to/dist/index.js`
+3. Install globally: `npm link` (from this directory)
 
 ## Architecture
 
@@ -43,7 +43,7 @@ src/
     task-table.ts      # Sheet -> ParsedTask[]
     gviz.ts            # GViz query API
 
-  tools/               # MCP tool implementations
+  tools/               # Legacy MCP handlers (see backup.md)
     get-tasks.ts
     clarify.ts
     start-task.ts
@@ -51,9 +51,10 @@ src/
     merge-task.ts
     update-status.ts
 
+  cli.ts               # CLI command implementations
   config.ts            # Config loading (global + project)
-  server.ts            # MCP server setup
-  index.ts             # CLI entry point
+  server.ts            # Legacy MCP server (deprecated)
+  index.ts             # Entry point
 ```
 
 ## Google Sheets Tables Compatibility
@@ -119,13 +120,26 @@ The pizza-themed format prevents collisions with UUIDs from the google-apps-scri
 - TaskID (e.g., `pepperoni-42069` or `xxx-xxx-xxx-xxx`)
 - Partial task name match
 
-## Tools
+## CLI Commands
 
-- `get_project_tasks` - Fetch and parse all tasks from configured sheet
-- `update_task_status` - Update task stage or append notes
-- `start_task` - Claim a task and optionally create a branch
-- `complete_task` - Mark task done with PR link
-- `confirm_and_merge` - Request approval to merge
+```bash
+sheets-claude tasks              # List tasks (human-readable)
+sheets-claude tasks --json       # List tasks (JSON output)
+sheets-claude tasks --all        # Include completed tasks
+
+sheets-claude create "Task"      # Create new task
+  --priority P1                  # Set priority
+  --due 2024-12-31               # Set due date
+  --tags "tag1,tag2"             # Add tags
+
+sheets-claude update <id>        # Update task
+  --stage doing                  # Change stage
+  --notes "Note text"            # Append notes
+
+sheets-claude start <id>         # Claim task, create branch
+sheets-claude done <id> -m "msg" # Commit, push, create PR
+sheets-claude merge <id> <pr#>   # Merge PR, mark done
+```
 
 ## Development
 
@@ -133,11 +147,12 @@ The pizza-themed format prevents collisions with UUIDs from the google-apps-scri
 npm install
 npm run build    # Compile TypeScript
 npm run dev      # Watch mode
+npm link         # Install globally
 ```
 
-After changes, restart the MCP server:
-```
-/mcp restart sheets-claude
+After changes, rebuild:
+```bash
+npm run build
 ```
 
 ## Testing the Daemon

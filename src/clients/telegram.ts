@@ -22,8 +22,8 @@ export class TelegramClient {
 
   // Send a message to the configured chat
   async sendMessage(text: string): Promise<TelegramMessage> {
-    // Log outgoing message
-    console.log(`[TG →] ${text.replace(/\n/g, ' ').substring(0, 100)}${text.length > 100 ? '...' : ''}`);
+    // Log outgoing message (use stderr to avoid corrupting MCP stdio protocol)
+    console.error(`[TG →] ${text.replace(/\n/g, ' ').substring(0, 100)}${text.length > 100 ? '...' : ''}`);
 
     const message = await this.bot.api.sendMessage(this.chatId, text, {
       parse_mode: 'Markdown',
