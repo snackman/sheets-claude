@@ -10,6 +10,7 @@
  *   claim <id> [--member-id]         Full task pickup: Doing + worktree + plan
  *   done <id> [options]              Complete task, create PR
  *   merge <id> <pr> [--method]       Merge PR and mark done
+ *   status [--json] [--no-write]     Print project status report
  */
 
 import * as fs from 'fs';
@@ -24,6 +25,7 @@ import { loadProjectConfig, getEffectiveConfig } from './config.js';
 import { normalizeStage } from './parser/stages.js';
 import { validatePlanFile, formatSingleResult, formatAggregateResult } from './validators/plan.js';
 import { buildConflictReport, ConflictReport } from './validators/plan-conflicts.js';
+import { cmdStatus } from './commands/status.js';
 
 // ============================================================================
 // Types
@@ -1034,6 +1036,10 @@ COMMANDS:
   merge <id> <pr-number>   Merge PR and mark task done
     --method <method>      Merge method: merge, squash, rebase (default: squash)
 
+  status                   Print project status report
+    --json, -j             Output as JSON
+    --no-write             Don't write to status.md
+
   validate-plan <path>     Validate a plan file against the template
     --strict               Also check Files Modified paths exist
     --json                 Output as JSON
@@ -1092,8 +1098,12 @@ export async function runCLI(args: string[]): Promise<void> {
 
     case 'update':
     case 'set':
-    case 'status':
       result = await cmdUpdate(positional, flags);
+      break;
+
+    case 'status':
+    case 'report':
+      result = await cmdStatus(flags);
       break;
 
     case 'start':
