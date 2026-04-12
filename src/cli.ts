@@ -9,6 +9,7 @@
  *   start <id> [--member-id]         Claim task and create branch
  *   done <id> [options]              Complete task, create PR
  *   merge <id> <pr> [--method]       Merge PR and mark done
+ *   revert <id> [--pr <number>]     Revert a merged PR and reopen task
  */
 
 import { SheetsClient } from './clients/sheets.js';
@@ -551,6 +552,146 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
   }
 }
 
+async function cmdRevert(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const taskId = positional[0];
+  if (!taskId) {
+    return { success: false, error: 'Task ID required. Usage: sheets-claude revert <id> [--pr <number>]' };
+  }
+
+  const projectConfig = loadProjectConfig();
+  if (!projectConfig?.sheet_url) {
+    return { success: false, error: 'No sheet URL configured.' };
+  }
+
+  try {
+    const sheetsClient = new SheetsClient(projectConfig.sheet_url);
+    const table = await sheetsClient.fetchViaGViz();
+    const tasks = parseTaskTable(table);
+    const task = findTask(tasks, taskId);
+
+    if (!task) {
+      return { success: false, error: `Task "${taskId}" not found.` };
+    }
+
+    const rowIndex = await sheetsClient.findRowByTaskId(task.id);
+    if (!rowIndex) {
+      return { success: false, error: `Could not find row for TaskID "${task.id}".` };
+    }
+
+    const github = new GitHubClient();
+
+    // Resolve PR number: --pr flag > notes extraction > GitHub search
+    let prNumber: number | undefined;
+
+    if (typeof flags.pr === 'string') {
+      prNumber = parseInt(flags.pr, 10);
+    }
+
+    if (!prNumber && task.notes) {
+      // Extract PR numbers from notes (e.g., "PR #42", "#42 merged")
+      const prMatches = task.notes.match(/#(\d+)/g);
+      if (prMatches && prMatches.length > 0) {
+        // Use the last PR number mentioned in notes (most recent)
+        const lastMatch = prMatches[prMatches.length - 1];
+        prNumber = parseInt(lastMatch.slice(1), 10);
+      }
+    }
+
+    if (!prNumber) {
+      // Search GitHub for PRs associated with this task ID
+      const foundPr = await github.findPullRequestForTask(task.id);
+      if (foundPr) {
+        prNumber = foundPr.number;
+      }
+    }
+
+    if (!prNumber) {
+      return { success: false, error: `Could not determine PR for task "${task.id}". Use --pr <number> to specify.` };
+    }
+
+    // Verify PR is merged and get merge commit SHA
+    const mergeSha = await github.getMergeCommitSha(prNumber);
+    if (!mergeSha) {
+      return { success: false, error: `PR #${prNumber} is not merged or has no merge commit SHA.` };
+    }
+
+    // Guard against dirty working tree
+    if (github.hasUncommittedChanges()) {
+      return { success: false, error: 'You have uncommitted changes. Commit or stash them first.' };
+    }
+
+    // Create revert branch from default branch
+    const revertBranch = `revert-${task.id}`;
+    const defaultBranch = await github.getDefaultBranch();
+
+    try {
+      await github.createBranch(revertBranch);
+    } catch (e) {
+      return { success: false, error: `Could not create branch "${revertBranch}". It may already exist. Error: ${e instanceof Error ? e.message : String(e)}` };
+    }
+
+    github.fetchRemote();
+    github.checkoutBranch(revertBranch);
+
+    // Run the revert (with squash-merge fallback)
+    const result = github.revertCommit(mergeSha, 1);
+
+    if (!result.success) {
+      // Clean up on failure
+      if (result.conflict) {
+        github.abortRevert();
+      }
+
+      try { github.checkoutBranch(defaultBranch); } catch { /* ignore */ }
+      github.deleteLocalBranch(revertBranch);
+      try { await github.deleteRemoteBranch(revertBranch); } catch { /* ignore */ }
+
+      if (result.conflict) {
+        return {
+          success: false,
+          error: `Revert has conflicts. Resolve manually:\n  git checkout -b ${revertBranch} origin/${defaultBranch} && git revert ${mergeSha} --no-edit -m 1`,
+        };
+      }
+      return { success: false, error: `git revert failed: ${result.error}` };
+    }
+
+    // Push and create draft PR
+    github.push(revertBranch, true);
+
+    const revertPr = await github.createPullRequest(
+      `Revert: ${task.id}`,
+      `Reverts #${prNumber} (merge commit \`${mergeSha}\`).\n\n## Original Task\n\n${task.task}\n\n---\n_Task ID: ${task.id}_`,
+      revertBranch,
+      undefined,
+      true // draft
+    );
+
+    // Re-open task in sheet
+    await sheetsClient.updateTaskStage(rowIndex, 'Doing');
+    await sheetsClient.appendTaskNotes(
+      rowIndex,
+      `Reverted via PR #${revertPr.number}. Original PR #${prNumber} (merge ${mergeSha.slice(0, 7)}) rolled back.`
+    );
+
+    return {
+      success: true,
+      data: {
+        id: task.id,
+        task: task.task,
+        originalPr: prNumber,
+        mergeCommit: mergeSha.slice(0, 7),
+        revertPr: {
+          number: revertPr.number,
+          url: revertPr.url,
+        },
+        message: `Revert PR #${revertPr.number} created. Task "${task.id}" reopened as Doing.`,
+      },
+    };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 function showHelp(): void {
   console.log(`
 sheets-claude - Task management via Google Sheets
@@ -586,6 +727,9 @@ COMMANDS:
   merge <id> <pr-number>   Merge PR and mark task done
     --method <method>      Merge method: merge, squash, rebase (default: squash)
 
+  revert <id>              Revert a merged PR and reopen the task
+    --pr <number>          PR number (auto-detected from notes/GitHub if omitted)
+
   help                     Show this help
 
 CONFIGURATION:
@@ -603,6 +747,8 @@ EXAMPLES:
   sheets-claude start pepperoni-42069
   sheets-claude done pepperoni-42069 --message "Implement auth flow"
   sheets-claude merge pepperoni-42069 123
+  sheets-claude revert pepperoni-42069
+  sheets-claude revert pepperoni-42069 --pr 123
 `);
 }
 
@@ -649,6 +795,11 @@ export async function runCLI(args: string[]): Promise<void> {
     case 'merge':
     case 'close':
       result = await cmdMerge(positional, flags);
+      break;
+
+    case 'revert':
+    case 'rollback':
+      result = await cmdRevert(positional, flags);
       break;
 
     case 'help':
