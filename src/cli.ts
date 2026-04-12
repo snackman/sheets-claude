@@ -996,6 +996,135 @@ async function cmdCheckConflicts(flags: Record<string, string | boolean>): Promi
   return { success: false, error: out };
 }
 
+async function cmdRevert(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const taskId = positional[0];
+  if (!taskId) {
+    return { success: false, error: 'Task ID required. Usage: sheets-claude revert <id> [--pr <number>]' };
+  }
+
+  const projectConfig = loadProjectConfig();
+  if (!projectConfig?.sheet_url) {
+    return { success: false, error: 'No sheet URL configured.' };
+  }
+
+  try {
+    const sheetsClient = new SheetsClient(projectConfig.sheet_url);
+    const table = await sheetsClient.fetchViaGViz();
+    const tasks = parseTaskTable(table);
+    const task = findTask(tasks, taskId);
+
+    if (!task) {
+      return { success: false, error: `Task "${taskId}" not found.` };
+    }
+
+    const rowIndex = await sheetsClient.findRowByTaskId(task.id);
+    if (!rowIndex) {
+      return { success: false, error: `Could not find row for TaskID "${task.id}".` };
+    }
+
+    const github = new GitHubClient();
+
+    // Resolve PR number: --pr flag > notes extraction > GitHub search
+    let prNumber: number | undefined;
+
+    if (typeof flags.pr === 'string') {
+      prNumber = parseInt(flags.pr, 10);
+    }
+
+    if (!prNumber && task.notes) {
+      const prMatches = task.notes.match(/#(\d+)/g);
+      if (prMatches && prMatches.length > 0) {
+        const lastMatch = prMatches[prMatches.length - 1];
+        prNumber = parseInt(lastMatch.slice(1), 10);
+      }
+    }
+
+    if (!prNumber) {
+      const foundPr = await github.findPullRequestForTask(task.id);
+      if (foundPr) {
+        prNumber = foundPr.number;
+      }
+    }
+
+    if (!prNumber) {
+      return { success: false, error: `Could not determine PR for task "${task.id}". Use --pr <number> to specify.` };
+    }
+
+    const mergeSha = await github.getMergeCommitSha(prNumber);
+    if (!mergeSha) {
+      return { success: false, error: `PR #${prNumber} is not merged or has no merge commit SHA.` };
+    }
+
+    if (github.hasUncommittedChanges()) {
+      return { success: false, error: 'You have uncommitted changes. Commit or stash them first.' };
+    }
+
+    const revertBranch = `revert-${task.id}`;
+    const defaultBranch = await github.getDefaultBranch();
+
+    try {
+      await github.createBranch(revertBranch);
+    } catch (e) {
+      return { success: false, error: `Could not create branch "${revertBranch}". It may already exist. Error: ${e instanceof Error ? e.message : String(e)}` };
+    }
+
+    github.fetchRemote();
+    github.checkoutBranch(revertBranch);
+
+    const result = github.revertCommit(mergeSha, 1);
+
+    if (!result.success) {
+      if (result.conflict) {
+        github.abortRevert();
+      }
+      try { github.checkoutBranch(defaultBranch); } catch { /* ignore */ }
+      github.deleteLocalBranch(revertBranch);
+      try { await github.deleteRemoteBranch(revertBranch); } catch { /* ignore */ }
+
+      if (result.conflict) {
+        return {
+          success: false,
+          error: `Revert has conflicts. Resolve manually:\n  git checkout -b ${revertBranch} origin/${defaultBranch} && git revert ${mergeSha} --no-edit -m 1`,
+        };
+      }
+      return { success: false, error: `git revert failed: ${result.error}` };
+    }
+
+    github.push(revertBranch, true);
+
+    const revertPr = await github.createPullRequest(
+      `Revert: ${task.id}`,
+      `Reverts #${prNumber} (merge commit \`${mergeSha}\`).\n\n## Original Task\n\n${task.task}\n\n---\n_Task ID: ${task.id}_`,
+      revertBranch,
+      undefined,
+      true
+    );
+
+    await sheetsClient.updateTaskStage(rowIndex, 'Doing');
+    await sheetsClient.appendTaskNotes(
+      rowIndex,
+      `Reverted via PR #${revertPr.number}. Original PR #${prNumber} (merge ${mergeSha.slice(0, 7)}) rolled back.`
+    );
+
+    return {
+      success: true,
+      data: {
+        id: task.id,
+        task: task.task,
+        originalPr: prNumber,
+        mergeCommit: mergeSha.slice(0, 7),
+        revertPr: {
+          number: revertPr.number,
+          url: revertPr.url,
+        },
+        message: `Revert PR #${revertPr.number} created. Task "${task.id}" reopened as Doing.`,
+      },
+    };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 function showHelp(): void {
   console.log(`
 sheets-claude - Task management via Google Sheets
@@ -1048,6 +1177,9 @@ COMMANDS:
     --dir <path>           Directory to scan (default: plans)
     --strict               Also check Files Modified paths exist
     --json                 Output as JSON
+
+  revert <id>              Revert a merged PR and reopen the task
+    --pr <number>          PR number (auto-detected from notes/GitHub if omitted)
 
   check-conflicts          Detect overlapping "Files to Modify" across plans
     --dir <path>           Plans directory (default: plans)
@@ -1126,6 +1258,11 @@ export async function runCLI(args: string[]): Promise<void> {
     case 'merge':
     case 'close':
       result = await cmdMerge(positional, flags);
+      break;
+
+    case 'revert':
+    case 'rollback':
+      result = await cmdRevert(positional, flags);
       break;
 
     case 'validate-plan':
