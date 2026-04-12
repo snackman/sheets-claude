@@ -14,6 +14,7 @@
 import { SheetsClient } from './clients/sheets.js';
 import { GitHubClient } from './clients/github.js';
 import { PreviewClient } from './clients/preview.js';
+import { runTests, type TestRunResult } from './clients/test-runner.js';
 import { parseTaskTable, findTask, ParsedTask } from './parser/task-table.js';
 import { loadProjectConfig, getEffectiveConfig } from './config.js';
 import { normalizeStage } from './tools/update-status.js';
@@ -403,6 +404,8 @@ async function cmdStart(positional: string[], flags: Record<string, string | boo
 async function cmdDone(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
   const taskId = positional[0];
   const commitMessage = typeof flags.message === 'string' ? flags.message : typeof flags.m === 'string' ? flags.m : undefined;
+  const skipTests = !!(flags['skip-tests']);
+  const skipHttpCheck = !!(flags['no-http-check']);
 
   if (!taskId) {
     return { success: false, error: 'Task ID required. Usage: sheets-claude done <id> --message "Commit message"' };
@@ -439,6 +442,21 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
       return { success: false, error: 'No uncommitted changes to commit.' };
     }
 
+    // --- Test gate: run tests BEFORE pushing ---
+    const testResult: TestRunResult = runTests({ cwd: process.cwd(), skip: skipTests });
+    if (testResult.ran && !testResult.passed) {
+      return {
+        success: false,
+        error: `Tests failed (${testResult.command}). Aborting before push.\n\n` +
+          `--- Output tail ---\n${testResult.output}\n\n` +
+          `Fix the failures and re-run, or pass --skip-tests to bypass.`,
+      };
+    }
+    if (!testResult.ran) {
+      console.error(`[sheets-claude] Skipping test gate: ${testResult.reason}`);
+    }
+
+    // --- Stage, commit, push ---
     const branchName = github.getCurrentBranch();
     github.stageAll();
     const commitSha = github.commit(commitMessage);
@@ -451,7 +469,7 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
 
     const pr = await github.createPullRequest(prTitle, prBody, branchName);
 
-    // Wait for preview
+    // --- Wait for preview ---
     let previewUrl: string | null = null;
     if (!flags['no-preview']) {
       const timeout = typeof flags.timeout === 'string' ? parseInt(flags.timeout) * 1000 : 300000;
@@ -459,10 +477,25 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
       previewUrl = deployment?.url || preview.generateVercelPreviewUrl(branchName);
     }
 
-    await sheetsClient.appendTaskNotes(
-      rowIndex,
-      `PR created: #${pr.number}${previewUrl ? ` | Preview: ${previewUrl}` : ''}`
-    );
+    // --- HTTP-verify preview URL ---
+    let httpCheck: Awaited<ReturnType<PreviewClient['verifyPreviewHttp']>> | null = null;
+    if (previewUrl && !skipHttpCheck) {
+      console.error(`[sheets-claude] Verifying preview URL: ${previewUrl}`);
+      httpCheck = await preview.verifyPreviewHttp(previewUrl);
+      if (httpCheck.ok) {
+        console.error(`[sheets-claude] Preview OK: ${httpCheck.status}`);
+      } else {
+        console.error(`[sheets-claude] Preview FAILED after ${httpCheck.attempts} attempts: ${httpCheck.error || httpCheck.status}`);
+      }
+    }
+
+    // --- Update notes with full status ---
+    const noteParts = [`PR created: #${pr.number}`];
+    if (previewUrl) noteParts.push(`Preview: ${previewUrl}`);
+    if (httpCheck) noteParts.push(httpCheck.ok ? `HTTP OK (${httpCheck.status})` : `HTTP FAIL (${httpCheck.error || httpCheck.status})`);
+    if (testResult.ran) noteParts.push(`Tests: ${testResult.passed ? 'passed' : 'failed'}`);
+    if (testResult.skipped) noteParts.push('Tests: skipped (--skip-tests)');
+    await sheetsClient.appendTaskNotes(rowIndex, noteParts.join(' | '));
 
     return {
       success: true,
@@ -476,6 +509,8 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
           url: pr.url,
         },
         preview: previewUrl,
+        httpCheck: httpCheck ? { ok: httpCheck.ok, status: httpCheck.status, attempts: httpCheck.attempts } : null,
+        tests: testResult.ran ? { passed: testResult.passed, command: testResult.command } : (testResult.skipped ? { skipped: true } : null),
         message: `Created PR #${pr.number}${previewUrl ? ` - Preview: ${previewUrl}` : ''}`,
       },
     };
@@ -581,6 +616,8 @@ COMMANDS:
     --title <title>        PR title (defaults to commit message)
     --body <body>          PR body
     --no-preview           Don't wait for preview URL
+    --no-http-check        Skip HTTP verification of preview URL
+    --skip-tests           Skip the test gate (dangerous)
     --timeout <seconds>    Preview timeout (default: 300)
 
   merge <id> <pr-number>   Merge PR and mark task done
