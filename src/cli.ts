@@ -17,6 +17,8 @@ import { PreviewClient } from './clients/preview.js';
 import { parseTaskTable, findTask, ParsedTask } from './parser/task-table.js';
 import { loadProjectConfig, getEffectiveConfig } from './config.js';
 import { normalizeStage } from './tools/update-status.js';
+import { buildMergeMetric, captureAndPersistMetric, type CaptureMetricResult } from './metrics.js';
+import { cmdMetrics } from './commands/metrics.js';
 
 // ============================================================================
 // Types
@@ -527,6 +529,26 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
     await sheetsClient.updateTaskStage(rowIndex, 'Done');
     await sheetsClient.appendTaskNotes(rowIndex, `Completed. PR #${prNumber} merged.`);
 
+    // --- BEGIN metrics capture (non-fatal) ---
+    let metricResult: CaptureMetricResult | null = null;
+    try {
+      const prWithStats = await github.getPullRequestWithStats(prNumber);
+      const metric = buildMergeMetric({
+        taskId: task.id,
+        taskTitle: task.task,
+        pr: prWithStats,
+        notes: task.notes,
+      });
+      metricResult = captureAndPersistMetric(metric, { cwd: process.cwd() });
+    } catch (e) {
+      metricResult = {
+        metric: null,
+        warnings: [`Metric capture failed: ${e instanceof Error ? e.message : String(e)}`],
+        jsonPath: '', mdPath: '', written: false,
+      };
+    }
+    // --- END metrics capture ---
+
     // Switch back to main
     try {
       const defaultBranch = await github.getDefaultBranch();
@@ -536,6 +558,15 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
       // Non-fatal
     }
 
+    const message = buildMergeMessage(prNumber, metricResult);
+
+    // Surface metric warnings (non-fatal)
+    if (metricResult?.warnings.length) {
+      for (const w of metricResult.warnings) {
+        console.error(`[metrics warning] ${w}`);
+      }
+    }
+
     return {
       success: true,
       data: {
@@ -543,12 +574,22 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
         task: task.task,
         pr: prNumber,
         stage: 'Done',
-        message: `Merged PR #${prNumber} and marked task done.`,
+        message,
       },
     };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : String(error) };
   }
+}
+
+function buildMergeMessage(prNumber: number, metric?: CaptureMetricResult | null): string {
+  let msg = `Merged PR #${prNumber} and marked task done.`;
+  if (metric?.written && metric.metric) {
+    const m = metric.metric;
+    const cycle = m.doingDurationHuman ? ` cycle ${m.doingDurationHuman},` : '';
+    msg += ` Metrics:${cycle} +${m.additions ?? 0}/-${m.deletions ?? 0} across ${m.changedFiles ?? 0} files.`;
+  }
+  return msg;
 }
 
 function showHelp(): void {
@@ -585,6 +626,11 @@ COMMANDS:
 
   merge <id> <pr-number>   Merge PR and mark task done
     --method <method>      Merge method: merge, squash, rebase (default: squash)
+
+  metrics                  Show merge metrics for completed tasks
+    --last <n>             Show last N merged tasks (default: 10)
+    --task <id>            Show metrics for one specific task
+    --json, -j             Output as JSON
 
   help                     Show this help
 
@@ -649,6 +695,11 @@ export async function runCLI(args: string[]): Promise<void> {
     case 'merge':
     case 'close':
       result = await cmdMerge(positional, flags);
+      break;
+
+    case 'metrics':
+    case 'stats':
+      result = await cmdMetrics(positional, flags);
       break;
 
     case 'help':
