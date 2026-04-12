@@ -20,7 +20,7 @@ import { SheetsClient } from './clients/sheets.js';
 import { GitHubClient } from './clients/github.js';
 import { PreviewClient } from './clients/preview.js';
 import { runTests, type TestRunResult } from './clients/test-runner.js';
-import { parseTaskTable, findTask, ParsedTask } from './parser/task-table.js';
+import { parseTaskTable, findTask, ParsedTask, isTaskBlocked, getActiveBlockers, getUnknownBlockers, detectCycles, findNewlyUnblockedTasks } from './parser/task-table.js';
 import { loadProjectConfig, getEffectiveConfig } from './config.js';
 import { normalizeStage } from './parser/stages.js';
 import { validatePlanFile, formatSingleResult, formatAggregateResult } from './validators/plan.js';
@@ -72,13 +72,22 @@ function parseArgs(args: string[]): { command: string; positional: string[]; fla
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
     if (arg.startsWith('--')) {
-      const [key, value] = arg.slice(2).split('=');
-      if (value !== undefined) {
+      const eqIdx = arg.indexOf('=');
+      if (eqIdx !== -1) {
+        // --key=value (including --key= for empty string)
+        const key = arg.slice(2, eqIdx);
+        const value = arg.slice(eqIdx + 1);
         flags[key] = value;
-      } else if (args[i + 1] && !args[i + 1].startsWith('-')) {
-        flags[key] = args[++i];
       } else {
-        flags[key] = true;
+        const key = arg.slice(2);
+        if (i + 1 < args.length && !args[i + 1].startsWith('-')) {
+          flags[key] = args[++i];
+        } else if (i + 1 < args.length && args[i + 1] === '') {
+          // Handle explicit empty string argument (e.g., --blocked-by "")
+          flags[key] = args[++i];
+        } else {
+          flags[key] = true;
+        }
       }
     } else if (arg.startsWith('-')) {
       flags[arg.slice(1)] = true;
@@ -372,6 +381,9 @@ async function cmdTasks(flags: Record<string, string | boolean>): Promise<CLIRes
     const table = await sheetsClient.fetchViaGViz();
     let tasks = parseTaskTable(table);
 
+    // Keep a reference to all tasks for dependency resolution (before stage filtering)
+    const allTasks = [...tasks];
+
     // Filter by stage
     const includeAll = flags.all || flags.a;
     if (!includeAll) {
@@ -381,19 +393,31 @@ async function cmdTasks(flags: Record<string, string | boolean>): Promise<CLIRes
       });
     }
 
+    // Separate blocked tasks unless --include-blocked
+    const includeBlocked = flags['include-blocked'];
+    let blockedTasks: PrioritizedTask[] = [];
+
     // Calculate priority scores
-    const prioritizedTasks: PrioritizedTask[] = tasks.map(task => ({
+    let prioritizedTasks: PrioritizedTask[] = tasks.map(task => ({
       ...task,
       urgencyBonus: calculateUrgencyBonus(task.dueDate),
       priorityScore: calculatePriorityScore(task),
     }));
 
+    if (!includeBlocked) {
+      blockedTasks = prioritizedTasks.filter(t => isTaskBlocked(t, allTasks));
+      prioritizedTasks = prioritizedTasks.filter(t => !isTaskBlocked(t, allTasks));
+    }
+
     prioritizedTasks.sort((a, b) => b.priorityScore - a.priorityScore);
+
+    // Detect cycles for warning banner
+    const cycles = detectCycles(allTasks);
 
     if (flags.json || flags.j) {
       return {
         success: true,
-        data: prioritizedTasks.map(t => ({
+        data: prioritizedTasks.concat(blockedTasks).map(t => ({
           id: t.id,
           task: t.task,
           stage: t.stage,
@@ -403,6 +427,9 @@ async function cmdTasks(flags: Record<string, string | boolean>): Promise<CLIRes
           lead: t.lead,
           tags: t.tags,
           notes: t.notes,
+          blockedBy: t.blockedBy,
+          blocked: isTaskBlocked(t, allTasks),
+          activeBlockers: getActiveBlockers(t, allTasks),
         })),
       };
     }
@@ -424,45 +451,84 @@ async function cmdTasks(flags: Record<string, string | boolean>): Promise<CLIRes
                'stuck', 'blocked', 'waiting', 'on hold'].includes(stage);
     });
 
-    let output = `Found ${prioritizedTasks.length} tasks\n\n`;
+    const totalCount = prioritizedTasks.length + blockedTasks.length;
+    let out = `Found ${totalCount} tasks`;
+    if (blockedTasks.length > 0 && !includeBlocked) {
+      out += ` (${blockedTasks.length} blocked, hidden)`;
+    }
+    out += '\n\n';
+
+    // Cycle warning banner
+    if (cycles.length > 0) {
+      out += `WARNING: ${cycles.length} dependency cycle(s) detected:\n`;
+      for (const cycle of cycles) {
+        out += `  ${cycle.join(' -> ')}\n`;
+      }
+      out += '\n';
+    }
 
     if (inProgress.length > 0) {
-      output += `IN PROGRESS (${inProgress.length}):\n`;
+      out += `IN PROGRESS (${inProgress.length}):\n`;
       inProgress.forEach(t => {
-        output += `  ${t.id}  ${t.task}\n`;
-        output += `    Lead: ${t.lead || 'Unassigned'}\n`;
+        let line = `  ${t.id}  ${t.task}`;
+        if (includeBlocked && t.blockedBy.length > 0) {
+          const active = getActiveBlockers(t, allTasks);
+          if (active.length > 0) {
+            line += `  [blocked by ${active.join(', ')}]`;
+          }
+        }
+        out += line + '\n';
+        out += `    Lead: ${t.lead || 'Unassigned'}\n`;
       });
-      output += '\n';
+      out += '\n';
     }
 
     if (testing.length > 0) {
-      output += `TEST (${testing.length}):\n`;
+      out += `TEST (${testing.length}):\n`;
       testing.forEach(t => {
-        output += `  ${t.id}  ${t.task}\n`;
-        output += `    Lead: ${t.lead || 'Unassigned'}\n`;
+        out += `  ${t.id}  ${t.task}\n`;
+        out += `    Lead: ${t.lead || 'Unassigned'}\n`;
       });
-      output += '\n';
+      out += '\n';
     }
 
     if (stuck.length > 0) {
-      output += `STUCK (${stuck.length}):\n`;
+      out += `STUCK (${stuck.length}):\n`;
       stuck.forEach(t => {
-        output += `  ${t.id}  ${t.task}\n`;
-        output += `    Lead: ${t.lead || 'Unassigned'}\n`;
+        out += `  ${t.id}  ${t.task}\n`;
+        out += `    Lead: ${t.lead || 'Unassigned'}\n`;
       });
-      output += '\n';
+      out += '\n';
     }
 
     if (todo.length > 0) {
-      output += `TODO (by priority):\n`;
+      out += `TODO (by priority):\n`;
       todo.forEach((t, i) => {
-        output += `  ${i + 1}. [${t.id}] ${t.task} (score: ${t.priorityScore})\n`;
-        if (t.priority) output += `     Priority: ${t.priority}\n`;
-        if (t.due) output += `     Due: ${t.due}\n`;
+        let line = `  ${i + 1}. [${t.id}] ${t.task} (score: ${t.priorityScore})`;
+        if (includeBlocked && t.blockedBy.length > 0) {
+          const active = getActiveBlockers(t, allTasks);
+          if (active.length > 0) {
+            line += `  [blocked by ${active.join(', ')}]`;
+          }
+        }
+        out += line + '\n';
+        if (t.priority) out += `     Priority: ${t.priority}\n`;
+        if (t.due) out += `     Due: ${t.due}\n`;
       });
+      out += '\n';
     }
 
-    return { success: true, data: output };
+    // Show blocked tasks section when --include-blocked is set
+    if (includeBlocked && blockedTasks.length > 0) {
+      out += `BLOCKED (${blockedTasks.length}):\n`;
+      blockedTasks.forEach(t => {
+        const active = getActiveBlockers(t, allTasks);
+        out += `  ${t.id}  ${t.task}  [blocked by ${active.join(', ')}]\n`;
+      });
+      out += '\n';
+    }
+
+    return { success: true, data: out };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -483,6 +549,25 @@ async function cmdCreate(positional: string[], flags: Record<string, string | bo
     const sheetsClient = new SheetsClient(projectConfig.sheet_url);
     const taskId = sheetsClient.createTaskId();
 
+    // Handle --blocked-by flag
+    const blockedByRaw = typeof flags['blocked-by'] === 'string' ? flags['blocked-by'] : '';
+    const blockedByIds = blockedByRaw
+      ? blockedByRaw.split(/[,;]/).map(s => s.trim()).filter(s => s.length > 0)
+      : [];
+
+    // Validate blocker IDs if provided
+    if (blockedByIds.length > 0) {
+      const table = await sheetsClient.fetchViaGViz();
+      const existingTasks = parseTaskTable(table);
+      const unknowns = blockedByIds.filter(id => !existingTasks.find(t => t.id === id));
+      if (unknowns.length > 0) {
+        console.error(`Warning: Unknown blocker ID(s): ${unknowns.join(', ')}`);
+      }
+
+      // Ensure the Blocked By column exists in the sheet
+      await sheetsClient.ensureBlockedByColumn();
+    }
+
     const tagsString = typeof flags.tags === 'string' ? flags.tags : '';
     const result = await sheetsClient.appendTaskRow({
       taskId,
@@ -492,6 +577,7 @@ async function cmdCreate(positional: string[], flags: Record<string, string | bo
       due: typeof flags.due === 'string' ? flags.due : '',
       notes: typeof flags.notes === 'string' ? flags.notes : '',
       tags: tagsString,
+      blockedBy: blockedByIds.join(', '),
     });
 
     return {
@@ -500,7 +586,8 @@ async function cmdCreate(positional: string[], flags: Record<string, string | bo
         id: result.taskId,
         task: taskDescription,
         row: result.rowNumber,
-        message: `Created task: ${result.taskId}`,
+        blockedBy: blockedByIds.length > 0 ? blockedByIds : undefined,
+        message: `Created task: ${result.taskId}${blockedByIds.length > 0 ? ` (blocked by ${blockedByIds.join(', ')})` : ''}`,
       },
     };
   } catch (error) {
@@ -516,9 +603,13 @@ async function cmdUpdate(positional: string[], flags: Record<string, string | bo
 
   const stage = typeof flags.stage === 'string' ? flags.stage : undefined;
   const notes = typeof flags.notes === 'string' ? flags.notes : undefined;
+  const blockedByFlag = flags['blocked-by'];
+  const hasBlockedBy = blockedByFlag !== undefined;
+  const blockedByValue = typeof blockedByFlag === 'string' ? blockedByFlag : undefined;
+  const forceFlag = flags.force;
 
-  if (!stage && !notes) {
-    return { success: false, error: 'Provide --stage or --notes to update.' };
+  if (!stage && !notes && !hasBlockedBy) {
+    return { success: false, error: 'Provide --stage, --notes, or --blocked-by to update.' };
   }
 
   const projectConfig = loadProjectConfig();
@@ -543,8 +634,56 @@ async function cmdUpdate(positional: string[], flags: Record<string, string | bo
 
     const updates: string[] = [];
 
+    // Handle --blocked-by update
+    if (hasBlockedBy) {
+      const newBlockedByIds = blockedByValue !== undefined
+        ? blockedByValue.split(/[,;]/).map(s => s.trim()).filter(s => s.length > 0)
+        : [];
+
+      // Validate blocker IDs
+      if (newBlockedByIds.length > 0) {
+        const unknowns = newBlockedByIds.filter(id => !tasks.find(t => t.id === id));
+        if (unknowns.length > 0) {
+          console.error(`Warning: Unknown blocker ID(s): ${unknowns.join(', ')}`);
+        }
+
+        // Cycle detection: clone tasks with proposed update, run detectCycles
+        const proposedTasks = tasks.map(t =>
+          t.id === task.id
+            ? { ...t, blockedBy: newBlockedByIds }
+            : t
+        );
+        const cycles = detectCycles(proposedTasks);
+        const taskInCycle = cycles.some(cycle => cycle.includes(task.id));
+
+        if (taskInCycle && !forceFlag) {
+          const relevantCycles = cycles.filter(cycle => cycle.includes(task.id));
+          return {
+            success: false,
+            error: `Dependency cycle detected: ${relevantCycles.map(c => c.join(' -> ')).join('; ')}. Use --force to override.`,
+          };
+        }
+
+        if (taskInCycle && forceFlag) {
+          console.error(`Warning: Creating dependency cycle. Cycle(s): ${cycles.filter(c => c.includes(task.id)).map(c => c.join(' -> ')).join('; ')}`);
+        }
+      }
+
+      // Ensure the Blocked By column exists
+      await sheetsClient.ensureBlockedByColumn();
+      await sheetsClient.updateTaskBlockedBy(rowIndex, newBlockedByIds.join(', '));
+
+      if (newBlockedByIds.length === 0) {
+        updates.push(`blocked-by: cleared`);
+      } else {
+        updates.push(`blocked-by: ${task.blockedBy.join(', ') || '(none)'} -> ${newBlockedByIds.join(', ')}`);
+      }
+    }
+
+    // Handle --stage update
+    let normalizedStage: string | undefined;
     if (stage) {
-      const normalizedStage = normalizeStage(stage);
+      normalizedStage = normalizeStage(stage);
       await sheetsClient.updateTaskStage(rowIndex, normalizedStage);
       updates.push(`stage: ${task.stage} -> ${normalizedStage}`);
     }
@@ -554,12 +693,30 @@ async function cmdUpdate(positional: string[], flags: Record<string, string | bo
       updates.push(`notes: added "${notes.substring(0, 30)}${notes.length > 30 ? '...' : ''}"`);
     }
 
+    // Unblock reporting: when task transitions to Done/Skip
+    let unblockedTaskIds: string[] = [];
+    const doneStages = ['done', 'completed', 'finished', 'closed', 'skip', 'skipped'];
+    if (normalizedStage && doneStages.includes(normalizedStage.toLowerCase())) {
+      // Re-fetch tasks to get current state after update
+      const freshTable = await sheetsClient.fetchViaGViz();
+      const freshTasks = parseTaskTable(freshTable);
+      // Override the just-updated task's stage in the fresh data
+      const updatedFreshTasks = freshTasks.map(t =>
+        t.id === task.id ? { ...t, stage: normalizedStage! } : t
+      );
+      unblockedTaskIds = findNewlyUnblockedTasks(task.id, updatedFreshTasks);
+      if (unblockedTaskIds.length > 0) {
+        console.error(`Unblocked ${unblockedTaskIds.length} task(s): ${unblockedTaskIds.join(', ')}`);
+      }
+    }
+
     return {
       success: true,
       data: {
         id: task.id,
         task: task.task,
         updates,
+        unblocked: unblockedTaskIds.length > 0 ? unblockedTaskIds : undefined,
         message: `Updated task: ${task.id}`,
       },
     };
@@ -1290,16 +1447,20 @@ COMMANDS:
   tasks                    List tasks from project sheet
     --all, -a              Include completed tasks
     --json, -j             Output as JSON
+    --include-blocked      Include blocked tasks (hidden by default)
 
   create <task>            Create a new task
     --priority <p>         Set priority (P1, P2, High, etc.)
     --due <date>           Set due date
     --tags <tags>          Comma-separated tags
     --notes <notes>        Add notes
+    --blocked-by <ids>     Comma-separated TaskIDs this task depends on
 
   update <id>              Update a task
     --stage <stage>        Set stage (To Do, Doing, Stuck, Test, Done, Skip)
     --notes <notes>        Append notes
+    --blocked-by <ids>     Set blocker TaskIDs (comma-separated; "" to clear)
+    --force                Override cycle detection for --blocked-by
 
   start <id>               Claim task and create feature branch
     --member-id <id>       Your member ID for tracking
@@ -1351,8 +1512,12 @@ CONFIGURATION:
 EXAMPLES:
   sheets-claude tasks
   sheets-claude tasks --json
+  sheets-claude tasks --include-blocked
   sheets-claude create "Add user authentication" --priority P1
+  sheets-claude create "Dependent task" --blocked-by pepperoni-42069
   sheets-claude update pepperoni-42069 --stage doing
+  sheets-claude update pepperoni-42069 --blocked-by "mozzarella-13579,burrata-71044"
+  sheets-claude update pepperoni-42069 --blocked-by ""
   sheets-claude start pepperoni-42069
   sheets-claude claim pepperoni-42069
   sheets-claude done pepperoni-42069 --message "Implement auth flow"
