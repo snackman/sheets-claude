@@ -164,7 +164,8 @@ export class GitHubClient {
     title: string,
     body: string,
     headBranch: string,
-    baseBranch?: string
+    baseBranch?: string,
+    draft: boolean = false
   ): Promise<PullRequest> {
     const base = baseBranch || (await this.getDefaultBranch());
 
@@ -175,6 +176,7 @@ export class GitHubClient {
       body,
       head: headBranch,
       base,
+      draft,
     });
 
     return {
