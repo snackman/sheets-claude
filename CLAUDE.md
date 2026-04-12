@@ -42,18 +42,10 @@ src/
   parser/              # Task parsing
     task-table.ts      # Sheet -> ParsedTask[]
     gviz.ts            # GViz query API
-
-  tools/               # Legacy MCP handlers (see backup.md)
-    get-tasks.ts
-    clarify.ts
-    start-task.ts
-    complete-task.ts
-    merge-task.ts
-    update-status.ts
+    stages.ts          # Stage normalization utilities
 
   cli.ts               # CLI command implementations
   config.ts            # Config loading (global + project)
-  server.ts            # Legacy MCP server (deprecated)
   index.ts             # Entry point
 ```
 
