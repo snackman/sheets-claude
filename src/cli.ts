@@ -9,6 +9,7 @@
  *   start <id> [--member-id]         Claim task and create branch
  *   done <id> [options]              Complete task, create PR
  *   merge <id> <pr> [--method]       Merge PR and mark done
+ *   status [--json] [--no-write]     Print project status report
  */
 
 import { SheetsClient } from './clients/sheets.js';
@@ -17,6 +18,7 @@ import { PreviewClient } from './clients/preview.js';
 import { parseTaskTable, findTask, ParsedTask } from './parser/task-table.js';
 import { loadProjectConfig, getEffectiveConfig } from './config.js';
 import { normalizeStage } from './tools/update-status.js';
+import { cmdStatus } from './commands/status.js';
 
 // ============================================================================
 // Types
@@ -586,6 +588,10 @@ COMMANDS:
   merge <id> <pr-number>   Merge PR and mark task done
     --method <method>      Merge method: merge, squash, rebase (default: squash)
 
+  status                   Print project status report
+    --json, -j             Output as JSON
+    --no-write             Don't write to status.md
+
   help                     Show this help
 
 CONFIGURATION:
@@ -630,8 +636,12 @@ export async function runCLI(args: string[]): Promise<void> {
 
     case 'update':
     case 'set':
-    case 'status':
       result = await cmdUpdate(positional, flags);
+      break;
+
+    case 'status':
+    case 'report':
+      result = await cmdStatus(flags);
       break;
 
     case 'start':
