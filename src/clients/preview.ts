@@ -7,6 +7,14 @@ export interface PreviewDeployment {
   environment: string;
 }
 
+export interface PreviewHttpCheck {
+  ok: boolean;
+  status: number | null;
+  url: string;
+  error?: string;
+  attempts: number;
+}
+
 export class PreviewClient {
   private projectConfig;
   private githubClient: GitHubClient;
@@ -174,5 +182,41 @@ export class PreviewClient {
       .replace(/^-|-$/g, '');
 
     return `https://${slugifiedBranch}--${site}.netlify.app`;
+  }
+
+  // Verify that a preview URL actually returns a successful HTTP response
+  async verifyPreviewHttp(
+    url: string,
+    opts: { maxAttempts?: number; delayMs?: number; timeoutMs?: number } = {}
+  ): Promise<PreviewHttpCheck> {
+    const maxAttempts = opts.maxAttempts ?? 5;
+    const delayMs = opts.delayMs ?? 5000;
+    const timeoutMs = opts.timeoutMs ?? 15000;
+
+    let lastError: string | undefined;
+    let lastStatus: number | null = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: controller.signal,
+          headers: { 'User-Agent': 'sheets-claude/1.0 (preview-verify)' },
+        });
+        clearTimeout(timer);
+        lastStatus = res.status;
+        if (res.ok) return { ok: true, status: res.status, url, attempts: attempt };
+        lastError = `HTTP ${res.status} ${res.statusText}`;
+      } catch (e: any) {
+        clearTimeout(timer);
+        lastError = e?.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : (e?.message ?? String(e));
+      }
+      if (attempt < maxAttempts) await new Promise(r => setTimeout(r, delayMs));
+    }
+
+    return { ok: false, status: lastStatus, url, error: lastError, attempts: maxAttempts };
   }
 }

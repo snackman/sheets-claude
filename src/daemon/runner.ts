@@ -6,6 +6,7 @@ import { parseTaskTable, getTodoTasks, ParsedTask } from '../parser/task-table.j
 import { loadGlobalConfig, loadProjectConfig, getConfigDir } from '../config.js';
 import { Worker } from './worker.js';
 import { DaemonState, getDaemonState } from './state.js';
+import { AgentStateStore, generateAgentId } from '../state/agent-state.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import { execSync } from 'child_process';
@@ -25,6 +26,7 @@ export class Daemon {
   private preview: PreviewClient;
   private worker: Worker;
   private state: DaemonState;
+  private agentStore: AgentStateStore;
   private running: boolean = false;
   private paused: boolean = false;
 
@@ -52,6 +54,7 @@ export class Daemon {
     this.github = new GitHubClient(config.projectPath);
     this.preview = new PreviewClient(config.projectPath);
     this.worker = new Worker(config.projectPath, this.telegram);
+    this.agentStore = new AgentStateStore({ scope: 'project', projectRoot: config.projectPath });
   }
 
   async start(): Promise<void> {
@@ -161,6 +164,8 @@ export class Daemon {
     }
 
     state.updateCurrentTask({ status: 'starting' });
+    const agentId = generateAgentId();
+    await this.agentStore.start(task.id, agentId, { status: 'starting' });
     await this.telegram.sendMessage(`🚀 Starting approved task...`);
 
     // Look up the actual row number by TaskID
@@ -196,11 +201,19 @@ export class Daemon {
       this.createWorktree(branchName, worktreePath);
       worktreeCreated = true;
 
+      // Update agent state with branch/worktree info
+      await this.agentStore.heartbeat(task.id, {
+        branch: branchName,
+        worktreePath,
+        status: 'working',
+      });
+
       // Set worker to use the worktree path
       this.worker.setWorkingPath(worktreePath);
 
       // Do the work
       state.updateCurrentTask({ status: 'working' });
+      this.worker.setAgentTracking(this.agentStore, task.id);
       await this.telegram.sendMessage(`💻 Claude is working on the task...\n\n_I'll send questions here if Claude needs input._`);
       const workResult = await this.worker.doTask(task);
 
@@ -253,6 +266,7 @@ export class Daemon {
 
       // Create PR
       state.updateCurrentTask({ status: 'pr' });
+      await this.agentStore.heartbeat(task.id, { status: 'pr' });
       await this.telegram.sendMessage(`📝 Creating pull request...`);
       const pr = await this.github.createPullRequest(
         task.task,
@@ -260,9 +274,11 @@ export class Daemon {
         branchName
       );
       state.updateCurrentTask({ prNumber: pr.number });
+      await this.agentStore.heartbeat(task.id, { prNumber: pr.number });
 
       // Wait for preview
       state.updateCurrentTask({ status: 'preview' });
+      await this.agentStore.heartbeat(task.id, { status: 'review' });
       await this.telegram.sendMessage(`👀 Waiting for preview deployment...`);
       const deployment = await this.preview.waitForPreview(branchName, 120000);
       const previewUrl = deployment?.url || this.preview.generateVercelPreviewUrl(branchName);
@@ -287,6 +303,9 @@ export class Daemon {
       await this.sheets.updateTaskStage(rowIndex, 'todo');
       await this.sheets.appendTaskNotes(rowIndex, `Failed: ${msg}`);
     } finally {
+      // Clean up agent tracking
+      await this.agentStore.stop(task.id).catch(() => {});
+      this.worker.clearAgentTracking();
       // Clean up worktree
       if (worktreeCreated) {
         this.removeWorktree(worktreePath);
