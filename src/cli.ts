@@ -26,6 +26,7 @@ import { normalizeStage } from './parser/stages.js';
 import { validatePlanFile, formatSingleResult, formatAggregateResult } from './validators/plan.js';
 import { buildConflictReport, ConflictReport } from './validators/plan-conflicts.js';
 import { cmdStatus } from './commands/status.js';
+import { cmdAgentStart, cmdHeartbeat, cmdAgentStop, cmdAgents, cmdCheckStale } from './commands/heartbeat.js';
 import { buildMergeMetric, captureAndPersistMetric, type CaptureMetricResult } from './metrics.js';
 import { cmdMetrics } from './commands/metrics.js';
 
@@ -1440,6 +1441,26 @@ export async function runCLI(args: string[]): Promise<void> {
     case 'metrics':
     case 'stats':
       result = await cmdMetrics(positional, flags);
+      break;
+
+    case 'agent-start':
+      result = await cmdAgentStart(positional, flags);
+      break;
+
+    case 'heartbeat':
+      result = await cmdHeartbeat(positional, flags);
+      break;
+
+    case 'agent-stop':
+      result = await cmdAgentStop(positional, flags);
+      break;
+
+    case 'agents':
+      result = await cmdAgents(positional, flags);
+      break;
+
+    case 'check-stale':
+      result = await cmdCheckStale(positional, flags);
       break;
 
     case 'help':
