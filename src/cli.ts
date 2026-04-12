@@ -834,6 +834,88 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
   }
 }
 
+async function cmdQuickfix(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const description = positional.join(' ').trim();
+  if (!description) {
+    return { success: false, error: 'Description required. Usage: sheets-claude quickfix "Fix typo in hero copy"' };
+  }
+
+  try {
+    const { project, memberId: configMemberId } = getEffectiveConfig();
+    const memberId = typeof flags['member-id'] === 'string' ? flags['member-id'] : configMemberId;
+
+    if (!project?.sheet_url) {
+      return { success: false, error: 'No sheet URL configured.' };
+    }
+
+    const sheetsClient = new SheetsClient(project.sheet_url);
+    const taskId = sheetsClient.createTaskId();
+
+    const userTags = typeof flags.tags === 'string'
+      ? flags.tags.split(',').map(t => t.trim()).filter(t => t.length > 0)
+      : [];
+    if (!userTags.some(t => t.toLowerCase() === 'quickfix')) {
+      userTags.push('quickfix');
+    }
+    const tags = userTags.join(',');
+
+    const priority = typeof flags.priority === 'string' ? flags.priority : 'P3';
+
+    await sheetsClient.appendTaskRow({
+      taskId,
+      task: description,
+      stage: '',
+      priority,
+      tags,
+    });
+
+    const table = await sheetsClient.fetchViaGViz();
+    const tasks = parseTaskTable(table);
+    const task = findTask(tasks, taskId);
+
+    if (!task) {
+      return { success: false, error: `Task was created but could not be found. TaskID: ${taskId}` };
+    }
+
+    const github = new GitHubClient();
+    const { branchName } = await startTaskOnBranch(sheetsClient, github, project, task, memberId);
+
+    const rowIndex = await sheetsClient.findRowByTaskId(taskId);
+    if (rowIndex) {
+      await sheetsClient.appendTaskNotes(rowIndex, 'Quickfix started - plan phase skipped.');
+    }
+
+    return {
+      success: true,
+      data: {
+        id: taskId,
+        task: description,
+        branch: branchName,
+        message: [
+          `Quickfix task created: ${taskId}`,
+          `Branch: ${branchName}`,
+          '',
+          'Next steps:',
+          '  1. Make your trivial change',
+          '  2. Run tests locally',
+          `  3. sheets-claude done ${taskId} -m "..."`,
+          '',
+          'The PR will be opened as DRAFT with quickfix: prefix.',
+          '',
+          'When is quickfix INAPPROPRIATE?',
+          '  - Multiple files (>3)',
+          '  - Business logic / state management',
+          '  - Security-related changes',
+          '  - DB migrations',
+          '  - >10 lines of code',
+        ].join('\n'),
+      },
+    };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 async function cmdMerge(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
   const taskId = positional[0];
   const prNumber = positional[1] ? parseInt(positional[1]) : undefined;
