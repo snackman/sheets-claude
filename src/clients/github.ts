@@ -12,6 +12,17 @@ export interface PullRequest {
   baseBranch: string;
 }
 
+export interface PullRequestWithStats extends PullRequest {
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  mergeCommitSha: string | null;
+  mergedBy: string | null;
+  mergedAt: string | null;
+  reviewers: string[];
+  reviewCount: number;
+}
+
 export interface BranchInfo {
   name: string;
   commit: string;
@@ -229,6 +240,52 @@ export class GitHubClient {
       state: data.state,
       headBranch: data.head.ref,
       baseBranch: data.base.ref,
+    };
+  }
+
+  // Get pull request with extended stats (additions, deletions, reviewers, etc.)
+  async getPullRequestWithStats(prNumber: number): Promise<PullRequestWithStats> {
+    const { data: pr } = await this.octokit.rest.pulls.get({
+      owner: this.owner,
+      repo: this.repo,
+      pull_number: prNumber,
+    });
+
+    let reviewers: string[] = [];
+    let reviewCount = 0;
+    try {
+      const { data: reviews } = await this.octokit.rest.pulls.listReviews({
+        owner: this.owner,
+        repo: this.repo,
+        pull_number: prNumber,
+        per_page: 100,
+      });
+      reviewCount = reviews.length;
+      const seen = new Set<string>();
+      for (const r of reviews) {
+        const login = r.user?.login;
+        if (login && !login.endsWith('[bot]') && !seen.has(login)) {
+          seen.add(login);
+          reviewers.push(login);
+        }
+      }
+    } catch { /* non-fatal */ }
+
+    return {
+      number: pr.number,
+      title: pr.title,
+      url: pr.html_url,
+      state: pr.state,
+      headBranch: pr.head.ref,
+      baseBranch: pr.base.ref,
+      additions: pr.additions ?? 0,
+      deletions: pr.deletions ?? 0,
+      changedFiles: pr.changed_files ?? 0,
+      mergeCommitSha: pr.merge_commit_sha ?? null,
+      mergedBy: pr.merged_by?.login ?? null,
+      mergedAt: pr.merged_at ?? null,
+      reviewers,
+      reviewCount,
     };
   }
 
