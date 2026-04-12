@@ -1,6 +1,7 @@
 import { TelegramClient } from '../clients/telegram.js';
 import { ParsedTask } from '../parser/task-table.js';
 import { getDaemonState, DaemonState } from './state.js';
+import { AgentStateStore } from '../state/agent-state.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
@@ -188,11 +189,44 @@ export class Worker {
   private workingPath: string;
   private lastProgressUpdate = 0;
   private progressUpdateThrottleMs = 5000; // Min 5 seconds between updates
+  private agentStore: AgentStateStore | null = null;
+  private agentTaskId: string | null = null;
+  private lastHeartbeatTime = 0;
+  private heartbeatThrottleMs = 10000; // Min 10 seconds between heartbeats
 
   constructor(projectPath: string, telegram: TelegramClient) {
     this.projectPath = projectPath;
     this.workingPath = projectPath;
     this.telegram = telegram;
+  }
+
+  /**
+   * Enable agent heartbeat tracking for the current task.
+   */
+  setAgentTracking(store: AgentStateStore, taskId: string): void {
+    this.agentStore = store;
+    this.agentTaskId = taskId;
+    this.lastHeartbeatTime = 0;
+  }
+
+  /**
+   * Disable agent heartbeat tracking.
+   */
+  clearAgentTracking(): void {
+    this.agentStore = null;
+    this.agentTaskId = null;
+    this.lastHeartbeatTime = 0;
+  }
+
+  /**
+   * Fire-and-forget heartbeat, throttled to once per 10 seconds.
+   */
+  private tickHeartbeat(): void {
+    if (!this.agentStore || !this.agentTaskId) return;
+    const now = Date.now();
+    if (now - this.lastHeartbeatTime < this.heartbeatThrottleMs) return;
+    this.lastHeartbeatTime = now;
+    this.agentStore.heartbeat(this.agentTaskId).catch(() => {});
   }
 
   setWorkingPath(workingPath: string): void {
@@ -375,6 +409,9 @@ Start by analyzing the task, then implement it. Ask questions if the requirement
         // Log Claude's output in real-time
         console.log(`[Claude] ${chunk.substring(0, 200).replace(/\n/g, ' ')}`);
 
+        // Send heartbeat (throttled)
+        this.tickHeartbeat();
+
         // Send progress to Telegram (filtered)
         this.sendProgressUpdate(chunk);
 
@@ -431,6 +468,9 @@ Start by analyzing the task, then implement it. Ask questions if the requirement
    */
   private sendProgressUpdate(chunk: string): void {
     const now = Date.now();
+
+    // Heartbeat on progress (throttled separately)
+    this.tickHeartbeat();
 
     // Throttle updates
     if (now - this.lastProgressUpdate < this.progressUpdateThrottleMs) {
