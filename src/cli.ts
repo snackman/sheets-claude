@@ -7,10 +7,14 @@
  *   create <task> [options]          Create a new task
  *   update <id> [options]            Update task stage/notes
  *   start <id> [--member-id]         Claim task and create branch
+ *   claim <id> [--member-id]         Full task pickup: Doing + worktree + plan
  *   done <id> [options]              Complete task, create PR
  *   merge <id> <pr> [--method]       Merge PR and mark done
  */
 
+import * as path from 'path';
+import * as fs from 'fs';
+import { execSync } from 'child_process';
 import { SheetsClient } from './clients/sheets.js';
 import { GitHubClient } from './clients/github.js';
 import { PreviewClient } from './clients/preview.js';
@@ -101,6 +105,90 @@ function createBranchSlug(taskName: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
     .substring(0, 40);
+}
+
+// ============================================================================
+// Claim helpers
+// ============================================================================
+
+function findPlanFile(projectPath: string, taskId: string): string | null {
+  const plansDir = path.join(projectPath, 'plans');
+  if (!fs.existsSync(plansDir)) return null;
+  const entries = fs.readdirSync(plansDir);
+  const prefixed = entries.find(f => f.toLowerCase().startsWith(`${taskId.toLowerCase()}-`) && f.endsWith('.md'));
+  if (prefixed) return path.join(plansDir, prefixed);
+  const exact = entries.find(f => f.toLowerCase() === `${taskId.toLowerCase()}.md`);
+  if (exact) return path.join(plansDir, exact);
+  return null;
+}
+
+function derivePlanSlug(planPath: string, taskId: string): string | null {
+  const base = path.basename(planPath, '.md').toLowerCase();
+  const prefix = `${taskId.toLowerCase()}-`;
+  if (!base.startsWith(prefix)) return null;
+  return base.slice(prefix.length);
+}
+
+function getWorktreePath(projectPath: string, taskId: string): string {
+  const basename = path.basename(path.resolve(projectPath));
+  return path.resolve(projectPath, '..', `${basename}-${taskId}`);
+}
+
+function runGit(args: string, cwd: string): string {
+  return execSync(`git ${args}`, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).toString().trim();
+}
+
+function isGitRepo(projectPath: string): boolean {
+  try { runGit('rev-parse --is-inside-work-tree', projectPath); return true; } catch { return false; }
+}
+
+function listWorktrees(projectPath: string): Array<{ path: string; branch?: string }> {
+  try {
+    const out = runGit('worktree list --porcelain', projectPath);
+    const entries: Array<{ path: string; branch?: string }> = [];
+    let current: { path?: string; branch?: string } = {};
+    for (const line of out.split(/\r?\n/)) {
+      if (line.startsWith('worktree ')) {
+        if (current.path) entries.push({ path: current.path, branch: current.branch });
+        current = { path: line.slice('worktree '.length) };
+      } else if (line.startsWith('branch ')) {
+        current.branch = line.slice('branch '.length).replace(/^refs\/heads\//, '');
+      } else if (line === '') {
+        if (current.path) entries.push({ path: current.path, branch: current.branch });
+        current = {};
+      }
+    }
+    if (current.path) entries.push({ path: current.path, branch: current.branch });
+    return entries;
+  } catch { return []; }
+}
+
+function findExistingWorktree(projectPath: string, worktreePath: string) {
+  const target = path.resolve(worktreePath).toLowerCase();
+  return listWorktrees(projectPath).find(w => path.resolve(w.path).toLowerCase() === target) || null;
+}
+
+function branchExists(projectPath: string, branchName: string): boolean {
+  try { runGit(`show-ref --verify --quiet refs/heads/${branchName}`, projectPath); return true; } catch { return false; }
+}
+
+function createWorktreeWithBranch(projectPath: string, worktreePath: string, branchName: string): void {
+  try { runGit('fetch origin', projectPath); } catch {}
+  if (branchExists(projectPath, branchName)) {
+    runGit(`worktree add "${worktreePath}" "${branchName}"`, projectPath);
+  } else {
+    runGit(`worktree add "${worktreePath}" -b "${branchName}"`, projectPath);
+  }
+}
+
+function copyPlanFile(planSrc: string, worktreePath: string): string | null {
+  try {
+    const destDir = path.join(worktreePath, 'plans');
+    if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+    const dest = path.join(destDir, path.basename(planSrc));
+    if (!fs.existsSync(dest)) fs.copyFileSync(planSrc, dest);
+    return dest;
+  } catch { return null; }
 }
 
 // ============================================================================
@@ -400,6 +488,100 @@ async function cmdStart(positional: string[], flags: Record<string, string | boo
   }
 }
 
+async function cmdClaim(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const taskId = positional[0];
+  if (!taskId) return { success: false, error: 'Task ID required. Usage: sheets-claude claim <id>' };
+
+  const projectPath = process.cwd();
+  if (!isGitRepo(projectPath)) return { success: false, error: 'Not inside a git repository.' };
+
+  const { project, memberId: configMemberId } = getEffectiveConfig();
+  const memberId = typeof flags['member-id'] === 'string' ? flags['member-id'] : configMemberId;
+  if (!project?.sheet_url) return { success: false, error: 'No sheet URL configured.' };
+
+  try {
+    const sheetsClient = new SheetsClient(project.sheet_url);
+    const table = await sheetsClient.fetchViaGViz();
+    const tasks = parseTaskTable(table);
+    const task = findTask(tasks, taskId);
+    if (!task) return { success: false, error: `Task "${taskId}" not found.` };
+
+    const rowIndex = await sheetsClient.findRowByTaskId(task.id);
+    if (!rowIndex) return { success: false, error: `Could not find row for TaskID "${task.id}".` };
+
+    const alreadyDoing = ['doing', 'in progress', 'in-progress', 'wip'].includes(task.stage.toLowerCase());
+    if (!alreadyDoing) await sheetsClient.updateTaskStage(rowIndex, 'Doing');
+    if (memberId) await sheetsClient.updateTaskLeadId(rowIndex, memberId);
+
+    const planPath = findPlanFile(projectPath, task.id);
+    const slugFromPlan = planPath ? derivePlanSlug(planPath, task.id) : null;
+    const slug = (slugFromPlan || createBranchSlug(task.task) || 'task').substring(0, 40);
+    const branchName = `${task.id}-${slug}`.substring(0, 100);
+
+    const worktreePath = getWorktreePath(projectPath, task.id);
+    const existing = findExistingWorktree(projectPath, worktreePath);
+    let worktreeStatus: 'created' | 'reused';
+
+    if (existing) {
+      worktreeStatus = 'reused';
+    } else if (fs.existsSync(worktreePath)) {
+      return { success: false, error: `Directory ${worktreePath} exists but is not a git worktree. Remove it manually.` };
+    } else {
+      try {
+        createWorktreeWithBranch(projectPath, worktreePath, branchName);
+        worktreeStatus = 'created';
+      } catch (e) {
+        return { success: false, error: `Failed to create worktree: ${e instanceof Error ? e.message : String(e)}` };
+      }
+    }
+
+    let copiedPlan: string | null = null;
+    let planWarning: string | null = null;
+    if (planPath) {
+      copiedPlan = copyPlanFile(planPath, worktreePath);
+      if (!copiedPlan) planWarning = `Could not copy plan file from ${planPath}`;
+    } else {
+      planWarning = `No plan file found at plans/${task.id}-*.md (continuing anyway)`;
+    }
+
+    if (!alreadyDoing) {
+      await sheetsClient.appendTaskNotes(rowIndex, `Claimed on branch ${branchName} at ${worktreePath}`);
+    }
+
+    const humanOutput = [
+      `Claimed task: ${task.id}`,
+      `  Task:     ${task.task}`,
+      `  Branch:   ${branchName}`,
+      `  Worktree: ${worktreePath} (${worktreeStatus})`,
+      `  Plan:     ${copiedPlan || '(none)'}`,
+      planWarning ? `  Warning:  ${planWarning}` : '',
+      '',
+      'Next steps:',
+      `  cd "${worktreePath}"`,
+      `  # Review plan: ${copiedPlan || '(no plan found)'}`,
+      `  # When done: sheets-claude done ${task.id} -m "Commit message"`,
+    ].filter(Boolean).join('\n');
+
+    return {
+      success: true,
+      data: {
+        id: task.id,
+        task: task.task,
+        branch: branchName,
+        worktreePath,
+        worktreeStatus,
+        planSource: planPath,
+        planCopied: copiedPlan,
+        planWarning,
+        stage: 'Doing',
+        message: humanOutput,
+      },
+    };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 async function cmdDone(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
   const taskId = positional[0];
   const commitMessage = typeof flags.message === 'string' ? flags.message : typeof flags.m === 'string' ? flags.m : undefined;
@@ -576,6 +758,9 @@ COMMANDS:
   start <id>               Claim task and create feature branch
     --member-id <id>       Your member ID for tracking
 
+  claim <id>               Full task pickup: mark Doing + create worktree + copy plan
+    --member-id <id>       Your member ID for tracking
+
   done <id>                Complete task, push changes, create PR
     --message, -m <msg>    Commit message (required)
     --title <title>        PR title (defaults to commit message)
@@ -601,6 +786,7 @@ EXAMPLES:
   sheets-claude create "Add user authentication" --priority P1
   sheets-claude update pepperoni-42069 --stage doing
   sheets-claude start pepperoni-42069
+  sheets-claude claim pepperoni-42069
   sheets-claude done pepperoni-42069 --message "Implement auth flow"
   sheets-claude merge pepperoni-42069 123
 `);
@@ -635,9 +821,12 @@ export async function runCLI(args: string[]): Promise<void> {
       break;
 
     case 'start':
-    case 'claim':
     case 'begin':
       result = await cmdStart(positional, flags);
+      break;
+
+    case 'claim':
+      result = await cmdClaim(positional, flags);
       break;
 
     case 'done':
