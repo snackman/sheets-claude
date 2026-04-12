@@ -11,12 +11,15 @@
  *   merge <id> <pr> [--method]       Merge PR and mark done
  */
 
+import * as fs from 'fs';
+import * as path from 'path';
 import { SheetsClient } from './clients/sheets.js';
 import { GitHubClient } from './clients/github.js';
 import { PreviewClient } from './clients/preview.js';
 import { parseTaskTable, findTask, ParsedTask } from './parser/task-table.js';
 import { loadProjectConfig, getEffectiveConfig } from './config.js';
 import { normalizeStage } from './parser/stages.js';
+import { buildConflictReport, ConflictReport } from './validators/plan-conflicts.js';
 
 // ============================================================================
 // Types
@@ -40,16 +43,16 @@ interface PrioritizedTask extends ParsedTask {
 function output(result: CLIResult, json: boolean = false): void {
   if (json) {
     console.log(JSON.stringify(result, null, 2));
-  } else if (result.success) {
-    if (typeof result.data === 'string') {
-      console.log(result.data);
-    } else {
-      console.log(JSON.stringify(result.data, null, 2));
-    }
-  } else {
-    console.error(`Error: ${result.error}`);
-    process.exit(1);
+    if (!result.success) process.exit(1);
+    return;
   }
+  if (result.success) {
+    if (typeof result.data === 'string') console.log(result.data);
+    else console.log(JSON.stringify(result.data, null, 2));
+    return;
+  }
+  console.error(`Error: ${result.error}`);
+  process.exit(1);
 }
 
 function parseArgs(args: string[]): { command: string; positional: string[]; flags: Record<string, string | boolean> } {
@@ -551,6 +554,53 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
   }
 }
 
+async function cmdCheckConflicts(flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const dirFlag = typeof flags.dir === 'string' ? flags.dir : 'plans';
+  const plansDir = path.isAbsolute(dirFlag) ? dirFlag : path.join(process.cwd(), dirFlag);
+
+  if (!fs.existsSync(plansDir)) {
+    return { success: false, error: `Plans directory not found: ${plansDir}` };
+  }
+
+  let report: ConflictReport;
+  try {
+    report = buildConflictReport(plansDir);
+  } catch (e) {
+    return { success: false, error: `Failed to scan plans: ${e instanceof Error ? e.message : String(e)}` };
+  }
+
+  if (flags.json || flags.j) {
+    return {
+      success: report.ok,
+      data: report,
+      error: report.ok ? undefined : `${report.conflicts.length} file conflict(s) found across ${report.scannedPlanCount} plans`,
+    };
+  }
+
+  // Human-readable
+  let out = `Scanned ${report.scannedPlanCount} plan file(s) in ${path.relative(process.cwd(), plansDir) || '.'}\n\n`;
+
+  if (report.plansWithoutFileSection.length > 0) {
+    out += `WARNING: ${report.plansWithoutFileSection.length} plan(s) without parseable "Files to Modify" section:\n`;
+    for (const p of report.plansWithoutFileSection) out += `  - ${p}\n`;
+    out += '\n';
+  }
+
+  if (report.conflicts.length === 0) {
+    out += 'No cross-plan conflicts detected. Safe to dispatch in parallel.\n';
+    return { success: true, data: out };
+  }
+
+  out += `CONFLICTS (${report.conflicts.length} file${report.conflicts.length === 1 ? '' : 's'}):\n\n`;
+  for (const c of report.conflicts) {
+    out += `  ${c.file}\n`;
+    for (const p of c.plans) out += `    - ${p.taskId ?? '(unknown task)'}  ${p.planFile}\n`;
+    out += '\n';
+  }
+  out += `Recommendation: sequence these plans rather than dispatching them in parallel.\n`;
+  return { success: false, error: out };
+}
+
 function showHelp(): void {
   console.log(`
 sheets-claude - Task management via Google Sheets
@@ -585,6 +635,10 @@ COMMANDS:
 
   merge <id> <pr-number>   Merge PR and mark task done
     --method <method>      Merge method: merge, squash, rebase (default: squash)
+
+  check-conflicts          Detect overlapping "Files to Modify" across plans
+    --dir <path>           Plans directory (default: plans)
+    --json, -j             Output as JSON
 
   help                     Show this help
 
@@ -649,6 +703,12 @@ export async function runCLI(args: string[]): Promise<void> {
     case 'merge':
     case 'close':
       result = await cmdMerge(positional, flags);
+      break;
+
+    case 'check-conflicts':
+    case 'conflicts':
+    case 'cc':
+      result = await cmdCheckConflicts(flags);
       break;
 
     case 'help':
