@@ -1,5 +1,7 @@
 import { Octokit } from 'octokit';
 import { execSync } from 'child_process';
+import { existsSync } from 'fs';
+import { join } from 'path';
 
 export interface PullRequest {
   number: number;
@@ -8,6 +10,17 @@ export interface PullRequest {
   state: string;
   headBranch: string;
   baseBranch: string;
+}
+
+export interface PullRequestWithStats extends PullRequest {
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  mergeCommitSha: string | null;
+  mergedBy: string | null;
+  mergedAt: string | null;
+  reviewers: string[];
+  reviewCount: number;
 }
 
 export interface BranchInfo {
@@ -164,7 +177,8 @@ export class GitHubClient {
     title: string,
     body: string,
     headBranch: string,
-    baseBranch?: string
+    baseBranch?: string,
+    draft: boolean = false
   ): Promise<PullRequest> {
     const base = baseBranch || (await this.getDefaultBranch());
 
@@ -175,6 +189,7 @@ export class GitHubClient {
       body,
       head: headBranch,
       base,
+      draft,
     });
 
     return {
@@ -228,6 +243,52 @@ export class GitHubClient {
     };
   }
 
+  // Get pull request with extended stats (additions, deletions, reviewers, etc.)
+  async getPullRequestWithStats(prNumber: number): Promise<PullRequestWithStats> {
+    const { data: pr } = await this.octokit.rest.pulls.get({
+      owner: this.owner,
+      repo: this.repo,
+      pull_number: prNumber,
+    });
+
+    let reviewers: string[] = [];
+    let reviewCount = 0;
+    try {
+      const { data: reviews } = await this.octokit.rest.pulls.listReviews({
+        owner: this.owner,
+        repo: this.repo,
+        pull_number: prNumber,
+        per_page: 100,
+      });
+      reviewCount = reviews.length;
+      const seen = new Set<string>();
+      for (const r of reviews) {
+        const login = r.user?.login;
+        if (login && !login.endsWith('[bot]') && !seen.has(login)) {
+          seen.add(login);
+          reviewers.push(login);
+        }
+      }
+    } catch { /* non-fatal */ }
+
+    return {
+      number: pr.number,
+      title: pr.title,
+      url: pr.html_url,
+      state: pr.state,
+      headBranch: pr.head.ref,
+      baseBranch: pr.base.ref,
+      additions: pr.additions ?? 0,
+      deletions: pr.deletions ?? 0,
+      changedFiles: pr.changed_files ?? 0,
+      mergeCommitSha: pr.merge_commit_sha ?? null,
+      mergedBy: pr.merged_by?.login ?? null,
+      mergedAt: pr.merged_at ?? null,
+      reviewers,
+      reviewCount,
+    };
+  }
+
   // Get deployments for a ref (branch or commit)
   async getDeployments(ref: string): Promise<Array<{ url: string; environment: string }>> {
     const { data: deployments } = await this.octokit.rest.repos.listDeployments({
@@ -271,5 +332,109 @@ export class GitHubClient {
   // Get the repo owner and name
   getRepoDetails(): { owner: string; repo: string } {
     return { owner: this.owner, repo: this.repo };
+  }
+
+  // Search for a PR associated with a task ID
+  async findPullRequestForTask(taskId: string): Promise<PullRequest | null> {
+    const { data } = await this.octokit.rest.search.issuesAndPullRequests({
+      q: `repo:${this.owner}/${this.repo} is:pr ${taskId} in:title,body`,
+      sort: 'updated',
+      order: 'desc',
+      per_page: 1,
+    });
+
+    if (data.items.length === 0) {
+      return null;
+    }
+
+    const item = data.items[0];
+    // Fetch full PR details to get head/base branch info
+    return this.getPullRequest(item.number);
+  }
+
+  // Get the merge commit SHA for a merged PR
+  async getMergeCommitSha(prNumber: number): Promise<string | null> {
+    const { data } = await this.octokit.rest.pulls.get({
+      owner: this.owner,
+      repo: this.repo,
+      pull_number: prNumber,
+    });
+
+    if (!data.merged || !data.merge_commit_sha) {
+      return null;
+    }
+
+    return data.merge_commit_sha;
+  }
+
+  // Revert a commit with squash-merge fallback
+  revertCommit(sha: string, mainline: number = 1): { success: boolean; conflict: boolean; error?: string } {
+    try {
+      execSync(`git revert ${sha} --no-edit -m ${mainline}`, {
+        cwd: this.cwd,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      return { success: true, conflict: false };
+    } catch (e: any) {
+      const err = e?.stderr?.toString() || '';
+      if (err.includes('is not a merge')) {
+        // Squash merge: retry without -m
+        try {
+          execSync(`git revert ${sha} --no-edit`, {
+            cwd: this.cwd,
+            encoding: 'utf-8',
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+          return { success: true, conflict: false };
+        } catch (e2: any) {
+          const status = execSync('git status --porcelain', { cwd: this.cwd, encoding: 'utf-8' }).trim();
+          const conflict = /^(UU|AA|DD|AU|UA|DU|UD) /m.test(status) || existsSync(join(this.cwd, '.git', 'REVERT_HEAD'));
+          return { success: false, conflict, error: e2?.stderr?.toString() || e2?.message };
+        }
+      }
+      const status = execSync('git status --porcelain', { cwd: this.cwd, encoding: 'utf-8' }).trim();
+      const conflict = /^(UU|AA|DD|AU|UA|DU|UD) /m.test(status) || existsSync(join(this.cwd, '.git', 'REVERT_HEAD'));
+      return { success: false, conflict, error: e?.stderr?.toString() || e?.message };
+    }
+  }
+
+  // Abort an in-progress revert
+  abortRevert(): void {
+    try {
+      execSync('git revert --abort', {
+        cwd: this.cwd,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch {
+      // Ignore errors if no revert in progress
+    }
+  }
+
+  // Delete a local branch
+  deleteLocalBranch(branchName: string): void {
+    try {
+      execSync(`git branch -D ${branchName}`, {
+        cwd: this.cwd,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch {
+      // Ignore errors if branch doesn't exist
+    }
+  }
+
+  // Delete a remote branch
+  async deleteRemoteBranch(branchName: string): Promise<void> {
+    try {
+      await this.octokit.rest.git.deleteRef({
+        owner: this.owner,
+        repo: this.repo,
+        ref: `heads/${branchName}`,
+      });
+    } catch {
+      // Ignore errors if branch doesn't exist on remote
+    }
   }
 }
