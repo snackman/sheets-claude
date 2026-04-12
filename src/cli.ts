@@ -20,7 +20,7 @@ import { SheetsClient } from './clients/sheets.js';
 import { GitHubClient } from './clients/github.js';
 import { PreviewClient } from './clients/preview.js';
 import { runTests, type TestRunResult } from './clients/test-runner.js';
-import { parseTaskTable, findTask, ParsedTask } from './parser/task-table.js';
+import { parseTaskTable, findTask, ParsedTask, isTaskBlocked, getActiveBlockers, getUnknownBlockers, detectCycles, findNewlyUnblockedTasks } from './parser/task-table.js';
 import { loadProjectConfig, getEffectiveConfig } from './config.js';
 import { normalizeStage } from './parser/stages.js';
 import { validatePlanFile, formatSingleResult, formatAggregateResult } from './validators/plan.js';
