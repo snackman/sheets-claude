@@ -12,15 +12,17 @@
  *   merge <id> <pr> [--method]       Merge PR and mark done
  */
 
-import * as path from 'path';
 import * as fs from 'fs';
+import * as path from 'path';
 import { execSync } from 'child_process';
 import { SheetsClient } from './clients/sheets.js';
 import { GitHubClient } from './clients/github.js';
 import { PreviewClient } from './clients/preview.js';
 import { parseTaskTable, findTask, ParsedTask } from './parser/task-table.js';
 import { loadProjectConfig, getEffectiveConfig } from './config.js';
-import { normalizeStage } from './tools/update-status.js';
+import { normalizeStage } from './parser/stages.js';
+import { validatePlanFile, formatSingleResult, formatAggregateResult } from './validators/plan.js';
+import { buildConflictReport, ConflictReport } from './validators/plan-conflicts.js';
 
 // ============================================================================
 // Types
@@ -44,16 +46,16 @@ interface PrioritizedTask extends ParsedTask {
 function output(result: CLIResult, json: boolean = false): void {
   if (json) {
     console.log(JSON.stringify(result, null, 2));
-  } else if (result.success) {
-    if (typeof result.data === 'string') {
-      console.log(result.data);
-    } else {
-      console.log(JSON.stringify(result.data, null, 2));
-    }
-  } else {
-    console.error(`Error: ${result.error}`);
-    process.exit(1);
+    if (!result.success) process.exit(1);
+    return;
   }
+  if (result.success) {
+    if (typeof result.data === 'string') console.log(result.data);
+    else console.log(JSON.stringify(result.data, null, 2));
+    return;
+  }
+  console.error(`Error: ${result.error}`);
+  process.exit(1);
 }
 
 function parseArgs(args: string[]): { command: string; positional: string[]; flags: Record<string, string | boolean> } {
@@ -105,6 +107,100 @@ function createBranchSlug(taskName: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
     .substring(0, 40);
+}
+
+interface PlanArchiveResult {
+  moved: string[];
+  alreadyArchived: string[];
+  skipped: boolean;
+  warning?: string;
+}
+
+function archivePlanFiles(taskId: string): PlanArchiveResult {
+  const result: PlanArchiveResult = { moved: [], alreadyArchived: [], skipped: false };
+  const cwd = process.cwd();
+  const plansDir = path.join(cwd, 'plans');
+  const doneDir = path.join(plansDir, 'done');
+
+  if (!fs.existsSync(plansDir)) {
+    result.skipped = true;
+    return result;
+  }
+
+  let activeMatches: string[] = [];
+  try {
+    activeMatches = fs.readdirSync(plansDir).filter((name) => {
+      if (!name.endsWith('.md')) return false;
+      return name === `${taskId}.md` || name.startsWith(`${taskId}-`);
+    });
+  } catch (e) {
+    result.warning = `Could not read plans/ directory: ${e instanceof Error ? e.message : String(e)}`;
+    return result;
+  }
+
+  let archivedMatches: string[] = [];
+  if (fs.existsSync(doneDir)) {
+    try {
+      archivedMatches = fs.readdirSync(doneDir).filter((name) => {
+        if (!name.endsWith('.md')) return false;
+        return name === `${taskId}.md` || name.startsWith(`${taskId}-`);
+      });
+    } catch { /* non-fatal */ }
+  }
+
+  if (activeMatches.length === 0) {
+    if (archivedMatches.length > 0) {
+      result.alreadyArchived = archivedMatches.map((n) => path.posix.join('plans', 'done', n));
+      return result;
+    }
+    result.warning = `No plan file found for task ${taskId} (looked for plans/${taskId}-*.md).`;
+    return result;
+  }
+
+  if (!fs.existsSync(doneDir)) {
+    try {
+      fs.mkdirSync(doneDir, { recursive: true });
+    } catch (e) {
+      result.warning = `Could not create plans/done/: ${e instanceof Error ? e.message : String(e)}`;
+      return result;
+    }
+  }
+
+  for (const fileName of activeMatches) {
+    const src = path.posix.join('plans', fileName);
+    const dest = path.posix.join('plans', 'done', fileName);
+
+    try {
+      execSync(`git mv -f "${src}" "${dest}"`, {
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      result.moved.push(dest);
+    } catch {
+      try {
+        fs.renameSync(path.join(cwd, src), path.join(cwd, dest));
+        result.moved.push(dest);
+      } catch (e2) {
+        const msg = e2 instanceof Error ? e2.message : String(e2);
+        result.warning = (result.warning ? result.warning + '; ' : '') + `Failed to move ${src}: ${msg}`;
+      }
+    }
+  }
+
+  return result;
+}
+
+function buildMergeMessage(prNumber: number, archive?: PlanArchiveResult): string {
+  let msg = `Merged PR #${prNumber} and marked task done.`;
+  if (archive?.moved.length) {
+    msg += ` Archived ${archive.moved.length} plan file${archive.moved.length > 1 ? 's' : ''}.`;
+  } else if (archive?.alreadyArchived.length) {
+    msg += ` Plan already archived.`;
+  } else if (archive?.warning) {
+    msg += ` (Plan archive warning: ${archive.warning})`;
+  }
+  return msg;
 }
 
 // ============================================================================
@@ -709,6 +805,19 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
     await sheetsClient.updateTaskStage(rowIndex, 'Done');
     await sheetsClient.appendTaskNotes(rowIndex, `Completed. PR #${prNumber} merged.`);
 
+    // Archive plan files
+    let archiveInfo: PlanArchiveResult | undefined;
+    try {
+      archiveInfo = archivePlanFiles(task.id);
+    } catch (e) {
+      archiveInfo = {
+        moved: [],
+        alreadyArchived: [],
+        skipped: false,
+        warning: `Plan archival failed: ${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+
     // Switch back to main
     try {
       const defaultBranch = await github.getDefaultBranch();
@@ -725,12 +834,129 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
         task: task.task,
         pr: prNumber,
         stage: 'Done',
-        message: `Merged PR #${prNumber} and marked task done.`,
+        archivedPlans: archiveInfo?.moved || [],
+        alreadyArchivedPlans: archiveInfo?.alreadyArchived || [],
+        planWarning: archiveInfo?.warning,
+        message: buildMergeMessage(prNumber, archiveInfo),
       },
     };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : String(error) };
   }
+}
+
+async function cmdValidatePlan(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const planPath = positional[0];
+  if (!planPath) {
+    return { success: false, error: 'Plan path required. Usage: sheets-claude validate-plan <path>' };
+  }
+
+  try {
+    const result = validatePlanFile(planPath, {
+      strict: !!flags.strict,
+      repoRoot: process.cwd(),
+    });
+
+    if (flags.json || flags.j) {
+      return { success: result.ok, data: result, error: result.ok ? undefined : 'Plan validation failed' };
+    }
+
+    return {
+      success: result.ok,
+      data: formatSingleResult(result),
+      error: result.ok ? undefined : 'Plan validation failed',
+    };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function cmdValidatePlans(flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const dir = typeof flags.dir === 'string' ? flags.dir : 'plans';
+
+  if (!fs.existsSync(dir)) {
+    return { success: false, error: `Directory "${dir}" does not exist.` };
+  }
+
+  const entries = fs.readdirSync(dir, { withFileTypes: true })
+    .filter(e => e.isFile() && e.name.endsWith('.md') && e.name !== '_template.md')
+    .map(e => path.join(dir, e.name));
+
+  if (entries.length === 0) {
+    return { success: true, data: `No plan files found in ${dir}/` };
+  }
+
+  const results = entries.map(p =>
+    validatePlanFile(p, { strict: !!flags.strict, repoRoot: process.cwd() })
+  );
+
+  const okCount = results.filter(r => r.ok).length;
+  const failCount = results.length - okCount;
+  const hasErrors = failCount > 0;
+
+  if (flags.json || flags.j) {
+    return {
+      success: !hasErrors,
+      data: {
+        results,
+        summary: { total: results.length, ok: okCount, failed: failCount },
+      },
+      error: hasErrors ? 'One or more plans failed validation' : undefined,
+    };
+  }
+
+  return {
+    success: !hasErrors,
+    data: formatAggregateResult(results),
+    error: hasErrors ? 'One or more plans failed validation' : undefined,
+  };
+}
+
+async function cmdCheckConflicts(flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const dirFlag = typeof flags.dir === 'string' ? flags.dir : 'plans';
+  const plansDir = path.isAbsolute(dirFlag) ? dirFlag : path.join(process.cwd(), dirFlag);
+
+  if (!fs.existsSync(plansDir)) {
+    return { success: false, error: `Plans directory not found: ${plansDir}` };
+  }
+
+  let report: ConflictReport;
+  try {
+    report = buildConflictReport(plansDir);
+  } catch (e) {
+    return { success: false, error: `Failed to scan plans: ${e instanceof Error ? e.message : String(e)}` };
+  }
+
+  if (flags.json || flags.j) {
+    return {
+      success: report.ok,
+      data: report,
+      error: report.ok ? undefined : `${report.conflicts.length} file conflict(s) found across ${report.scannedPlanCount} plans`,
+    };
+  }
+
+  // Human-readable
+  let out = `Scanned ${report.scannedPlanCount} plan file(s) in ${path.relative(process.cwd(), plansDir) || '.'}\n\n`;
+
+  if (report.plansWithoutFileSection.length > 0) {
+    out += `WARNING: ${report.plansWithoutFileSection.length} plan(s) without parseable "Files to Modify" section:\n`;
+    for (const p of report.plansWithoutFileSection) out += `  - ${p}\n`;
+    out += '\n';
+  }
+
+  if (report.conflicts.length === 0) {
+    out += 'No cross-plan conflicts detected. Safe to dispatch in parallel.\n';
+    return { success: true, data: out };
+  }
+
+  out += `CONFLICTS (${report.conflicts.length} file${report.conflicts.length === 1 ? '' : 's'}):\n\n`;
+  for (const c of report.conflicts) {
+    out += `  ${c.file}\n`;
+    for (const p of c.plans) out += `    - ${p.taskId ?? '(unknown task)'}  ${p.planFile}\n`;
+    out += '\n';
+  }
+  out += `Recommendation: sequence these plans rather than dispatching them in parallel.\n`;
+  return { success: false, error: out };
 }
 
 function showHelp(): void {
@@ -770,6 +996,19 @@ COMMANDS:
 
   merge <id> <pr-number>   Merge PR and mark task done
     --method <method>      Merge method: merge, squash, rebase (default: squash)
+
+  validate-plan <path>     Validate a plan file against the template
+    --strict               Also check Files Modified paths exist
+    --json                 Output as JSON
+
+  validate-plans           Validate all plans in plans/ directory
+    --dir <path>           Directory to scan (default: plans)
+    --strict               Also check Files Modified paths exist
+    --json                 Output as JSON
+
+  check-conflicts          Detect overlapping "Files to Modify" across plans
+    --dir <path>           Plans directory (default: plans)
+    --json, -j             Output as JSON
 
   help                     Show this help
 
@@ -838,6 +1077,20 @@ export async function runCLI(args: string[]): Promise<void> {
     case 'merge':
     case 'close':
       result = await cmdMerge(positional, flags);
+      break;
+
+    case 'validate-plan':
+      result = await cmdValidatePlan(positional, flags);
+      break;
+
+    case 'validate-plans':
+      result = await cmdValidatePlans(flags);
+      break;
+
+    case 'check-conflicts':
+    case 'conflicts':
+    case 'cc':
+      result = await cmdCheckConflicts(flags);
       break;
 
     case 'help':
