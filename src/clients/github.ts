@@ -1,5 +1,7 @@
 import { Octokit } from 'octokit';
 import { execSync } from 'child_process';
+import { existsSync } from 'fs';
+import { join } from 'path';
 
 export interface PullRequest {
   number: number;
@@ -273,5 +275,109 @@ export class GitHubClient {
   // Get the repo owner and name
   getRepoDetails(): { owner: string; repo: string } {
     return { owner: this.owner, repo: this.repo };
+  }
+
+  // Search for a PR associated with a task ID
+  async findPullRequestForTask(taskId: string): Promise<PullRequest | null> {
+    const { data } = await this.octokit.rest.search.issuesAndPullRequests({
+      q: `repo:${this.owner}/${this.repo} is:pr ${taskId} in:title,body`,
+      sort: 'updated',
+      order: 'desc',
+      per_page: 1,
+    });
+
+    if (data.items.length === 0) {
+      return null;
+    }
+
+    const item = data.items[0];
+    // Fetch full PR details to get head/base branch info
+    return this.getPullRequest(item.number);
+  }
+
+  // Get the merge commit SHA for a merged PR
+  async getMergeCommitSha(prNumber: number): Promise<string | null> {
+    const { data } = await this.octokit.rest.pulls.get({
+      owner: this.owner,
+      repo: this.repo,
+      pull_number: prNumber,
+    });
+
+    if (!data.merged || !data.merge_commit_sha) {
+      return null;
+    }
+
+    return data.merge_commit_sha;
+  }
+
+  // Revert a commit with squash-merge fallback
+  revertCommit(sha: string, mainline: number = 1): { success: boolean; conflict: boolean; error?: string } {
+    try {
+      execSync(`git revert ${sha} --no-edit -m ${mainline}`, {
+        cwd: this.cwd,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      return { success: true, conflict: false };
+    } catch (e: any) {
+      const err = e?.stderr?.toString() || '';
+      if (err.includes('is not a merge')) {
+        // Squash merge: retry without -m
+        try {
+          execSync(`git revert ${sha} --no-edit`, {
+            cwd: this.cwd,
+            encoding: 'utf-8',
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+          return { success: true, conflict: false };
+        } catch (e2: any) {
+          const status = execSync('git status --porcelain', { cwd: this.cwd, encoding: 'utf-8' }).trim();
+          const conflict = /^(UU|AA|DD|AU|UA|DU|UD) /m.test(status) || existsSync(join(this.cwd, '.git', 'REVERT_HEAD'));
+          return { success: false, conflict, error: e2?.stderr?.toString() || e2?.message };
+        }
+      }
+      const status = execSync('git status --porcelain', { cwd: this.cwd, encoding: 'utf-8' }).trim();
+      const conflict = /^(UU|AA|DD|AU|UA|DU|UD) /m.test(status) || existsSync(join(this.cwd, '.git', 'REVERT_HEAD'));
+      return { success: false, conflict, error: e?.stderr?.toString() || e?.message };
+    }
+  }
+
+  // Abort an in-progress revert
+  abortRevert(): void {
+    try {
+      execSync('git revert --abort', {
+        cwd: this.cwd,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch {
+      // Ignore errors if no revert in progress
+    }
+  }
+
+  // Delete a local branch
+  deleteLocalBranch(branchName: string): void {
+    try {
+      execSync(`git branch -D ${branchName}`, {
+        cwd: this.cwd,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch {
+      // Ignore errors if branch doesn't exist
+    }
+  }
+
+  // Delete a remote branch
+  async deleteRemoteBranch(branchName: string): Promise<void> {
+    try {
+      await this.octokit.rest.git.deleteRef({
+        owner: this.owner,
+        repo: this.repo,
+        ref: `heads/${branchName}`,
+      });
+    } catch {
+      // Ignore errors if branch doesn't exist on remote
+    }
   }
 }

@@ -1,7 +1,7 @@
 {
   "name": "sheets-claude",
   "version": "1.0.0",
-  "description": "MCP server for Google Sheets task automation with Claude Code",
+  "description": "CLI tool for Google Sheets task automation with Claude Code",
   "main": "dist/index.js",
   "bin": {
     "sheets-claude": "./dist/index.js"
@@ -14,7 +14,6 @@
     "prepare": "npm run build"
   },
   "keywords": [
-    "mcp",
     "claude",
     "google-sheets",
     "task-automation",
@@ -24,7 +23,6 @@
   "license": "MIT",
   "dependencies": {
     "@anthropic-ai/sdk": "^0.72.1",
-    "@modelcontextprotocol/sdk": "^1.0.0",
     "googleapis": "^140.0.0",
     "grammy": "^1.21.0",
     "octokit": "^4.0.0",

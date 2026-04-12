@@ -7,17 +7,25 @@
  *   create <task> [options]          Create a new task
  *   update <id> [options]            Update task stage/notes
  *   start <id> [--member-id]         Claim task and create branch
- *   quickfix <desc> [options]        Shortcut for trivial fixes (skips planning)
+ *   claim <id> [--member-id]         Full task pickup: Doing + worktree + plan
  *   done <id> [options]              Complete task, create PR
  *   merge <id> <pr> [--method]       Merge PR and mark done
+ *   status [--json] [--no-write]     Print project status report
  */
 
+import * as fs from 'fs';
+import * as path from 'path';
+import { execSync } from 'child_process';
 import { SheetsClient } from './clients/sheets.js';
 import { GitHubClient } from './clients/github.js';
 import { PreviewClient } from './clients/preview.js';
+import { runTests, type TestRunResult } from './clients/test-runner.js';
 import { parseTaskTable, findTask, ParsedTask } from './parser/task-table.js';
 import { loadProjectConfig, getEffectiveConfig } from './config.js';
-import { normalizeStage } from './tools/update-status.js';
+import { normalizeStage } from './parser/stages.js';
+import { validatePlanFile, formatSingleResult, formatAggregateResult } from './validators/plan.js';
+import { buildConflictReport, ConflictReport } from './validators/plan-conflicts.js';
+import { cmdStatus } from './commands/status.js';
 
 // ============================================================================
 // Types
@@ -41,16 +49,16 @@ interface PrioritizedTask extends ParsedTask {
 function output(result: CLIResult, json: boolean = false): void {
   if (json) {
     console.log(JSON.stringify(result, null, 2));
-  } else if (result.success) {
-    if (typeof result.data === 'string') {
-      console.log(result.data);
-    } else {
-      console.log(JSON.stringify(result.data, null, 2));
-    }
-  } else {
-    console.error(`Error: ${result.error}`);
-    process.exit(1);
+    if (!result.success) process.exit(1);
+    return;
   }
+  if (result.success) {
+    if (typeof result.data === 'string') console.log(result.data);
+    else console.log(JSON.stringify(result.data, null, 2));
+    return;
+  }
+  console.error(`Error: ${result.error}`);
+  process.exit(1);
 }
 
 function parseArgs(args: string[]): { command: string; positional: string[]; flags: Record<string, string | boolean> } {
@@ -102,6 +110,184 @@ function createBranchSlug(taskName: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
     .substring(0, 40);
+}
+
+interface PlanArchiveResult {
+  moved: string[];
+  alreadyArchived: string[];
+  skipped: boolean;
+  warning?: string;
+}
+
+function archivePlanFiles(taskId: string): PlanArchiveResult {
+  const result: PlanArchiveResult = { moved: [], alreadyArchived: [], skipped: false };
+  const cwd = process.cwd();
+  const plansDir = path.join(cwd, 'plans');
+  const doneDir = path.join(plansDir, 'done');
+
+  if (!fs.existsSync(plansDir)) {
+    result.skipped = true;
+    return result;
+  }
+
+  let activeMatches: string[] = [];
+  try {
+    activeMatches = fs.readdirSync(plansDir).filter((name) => {
+      if (!name.endsWith('.md')) return false;
+      return name === `${taskId}.md` || name.startsWith(`${taskId}-`);
+    });
+  } catch (e) {
+    result.warning = `Could not read plans/ directory: ${e instanceof Error ? e.message : String(e)}`;
+    return result;
+  }
+
+  let archivedMatches: string[] = [];
+  if (fs.existsSync(doneDir)) {
+    try {
+      archivedMatches = fs.readdirSync(doneDir).filter((name) => {
+        if (!name.endsWith('.md')) return false;
+        return name === `${taskId}.md` || name.startsWith(`${taskId}-`);
+      });
+    } catch { /* non-fatal */ }
+  }
+
+  if (activeMatches.length === 0) {
+    if (archivedMatches.length > 0) {
+      result.alreadyArchived = archivedMatches.map((n) => path.posix.join('plans', 'done', n));
+      return result;
+    }
+    result.warning = `No plan file found for task ${taskId} (looked for plans/${taskId}-*.md).`;
+    return result;
+  }
+
+  if (!fs.existsSync(doneDir)) {
+    try {
+      fs.mkdirSync(doneDir, { recursive: true });
+    } catch (e) {
+      result.warning = `Could not create plans/done/: ${e instanceof Error ? e.message : String(e)}`;
+      return result;
+    }
+  }
+
+  for (const fileName of activeMatches) {
+    const src = path.posix.join('plans', fileName);
+    const dest = path.posix.join('plans', 'done', fileName);
+
+    try {
+      execSync(`git mv -f "${src}" "${dest}"`, {
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      result.moved.push(dest);
+    } catch {
+      try {
+        fs.renameSync(path.join(cwd, src), path.join(cwd, dest));
+        result.moved.push(dest);
+      } catch (e2) {
+        const msg = e2 instanceof Error ? e2.message : String(e2);
+        result.warning = (result.warning ? result.warning + '; ' : '') + `Failed to move ${src}: ${msg}`;
+      }
+    }
+  }
+
+  return result;
+}
+
+function buildMergeMessage(prNumber: number, archive?: PlanArchiveResult): string {
+  let msg = `Merged PR #${prNumber} and marked task done.`;
+  if (archive?.moved.length) {
+    msg += ` Archived ${archive.moved.length} plan file${archive.moved.length > 1 ? 's' : ''}.`;
+  } else if (archive?.alreadyArchived.length) {
+    msg += ` Plan already archived.`;
+  } else if (archive?.warning) {
+    msg += ` (Plan archive warning: ${archive.warning})`;
+  }
+  return msg;
+}
+
+// ============================================================================
+// Claim helpers
+// ============================================================================
+
+function findPlanFile(projectPath: string, taskId: string): string | null {
+  const plansDir = path.join(projectPath, 'plans');
+  if (!fs.existsSync(plansDir)) return null;
+  const entries = fs.readdirSync(plansDir);
+  const prefixed = entries.find(f => f.toLowerCase().startsWith(`${taskId.toLowerCase()}-`) && f.endsWith('.md'));
+  if (prefixed) return path.join(plansDir, prefixed);
+  const exact = entries.find(f => f.toLowerCase() === `${taskId.toLowerCase()}.md`);
+  if (exact) return path.join(plansDir, exact);
+  return null;
+}
+
+function derivePlanSlug(planPath: string, taskId: string): string | null {
+  const base = path.basename(planPath, '.md').toLowerCase();
+  const prefix = `${taskId.toLowerCase()}-`;
+  if (!base.startsWith(prefix)) return null;
+  return base.slice(prefix.length);
+}
+
+function getWorktreePath(projectPath: string, taskId: string): string {
+  const basename = path.basename(path.resolve(projectPath));
+  return path.resolve(projectPath, '..', `${basename}-${taskId}`);
+}
+
+function runGit(args: string, cwd: string): string {
+  return execSync(`git ${args}`, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).toString().trim();
+}
+
+function isGitRepo(projectPath: string): boolean {
+  try { runGit('rev-parse --is-inside-work-tree', projectPath); return true; } catch { return false; }
+}
+
+function listWorktrees(projectPath: string): Array<{ path: string; branch?: string }> {
+  try {
+    const out = runGit('worktree list --porcelain', projectPath);
+    const entries: Array<{ path: string; branch?: string }> = [];
+    let current: { path?: string; branch?: string } = {};
+    for (const line of out.split(/\r?\n/)) {
+      if (line.startsWith('worktree ')) {
+        if (current.path) entries.push({ path: current.path, branch: current.branch });
+        current = { path: line.slice('worktree '.length) };
+      } else if (line.startsWith('branch ')) {
+        current.branch = line.slice('branch '.length).replace(/^refs\/heads\//, '');
+      } else if (line === '') {
+        if (current.path) entries.push({ path: current.path, branch: current.branch });
+        current = {};
+      }
+    }
+    if (current.path) entries.push({ path: current.path, branch: current.branch });
+    return entries;
+  } catch { return []; }
+}
+
+function findExistingWorktree(projectPath: string, worktreePath: string) {
+  const target = path.resolve(worktreePath).toLowerCase();
+  return listWorktrees(projectPath).find(w => path.resolve(w.path).toLowerCase() === target) || null;
+}
+
+function branchExists(projectPath: string, branchName: string): boolean {
+  try { runGit(`show-ref --verify --quiet refs/heads/${branchName}`, projectPath); return true; } catch { return false; }
+}
+
+function createWorktreeWithBranch(projectPath: string, worktreePath: string, branchName: string): void {
+  try { runGit('fetch origin', projectPath); } catch {}
+  if (branchExists(projectPath, branchName)) {
+    runGit(`worktree add "${worktreePath}" "${branchName}"`, projectPath);
+  } else {
+    runGit(`worktree add "${worktreePath}" -b "${branchName}"`, projectPath);
+  }
+}
+
+function copyPlanFile(planSrc: string, worktreePath: string): string | null {
+  try {
+    const destDir = path.join(worktreePath, 'plans');
+    if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+    const dest = path.join(destDir, path.basename(planSrc));
+    if (!fs.existsSync(dest)) fs.copyFileSync(planSrc, dest);
+    return dest;
+  } catch { return null; }
 }
 
 // ============================================================================
@@ -419,9 +605,105 @@ async function cmdStart(positional: string[], flags: Record<string, string | boo
   }
 }
 
+async function cmdClaim(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const taskId = positional[0];
+  if (!taskId) return { success: false, error: 'Task ID required. Usage: sheets-claude claim <id>' };
+
+  const projectPath = process.cwd();
+  if (!isGitRepo(projectPath)) return { success: false, error: 'Not inside a git repository.' };
+
+  const { project, memberId: configMemberId } = getEffectiveConfig();
+  const memberId = typeof flags['member-id'] === 'string' ? flags['member-id'] : configMemberId;
+  if (!project?.sheet_url) return { success: false, error: 'No sheet URL configured.' };
+
+  try {
+    const sheetsClient = new SheetsClient(project.sheet_url);
+    const table = await sheetsClient.fetchViaGViz();
+    const tasks = parseTaskTable(table);
+    const task = findTask(tasks, taskId);
+    if (!task) return { success: false, error: `Task "${taskId}" not found.` };
+
+    const rowIndex = await sheetsClient.findRowByTaskId(task.id);
+    if (!rowIndex) return { success: false, error: `Could not find row for TaskID "${task.id}".` };
+
+    const alreadyDoing = ['doing', 'in progress', 'in-progress', 'wip'].includes(task.stage.toLowerCase());
+    if (!alreadyDoing) await sheetsClient.updateTaskStage(rowIndex, 'Doing');
+    if (memberId) await sheetsClient.updateTaskLeadId(rowIndex, memberId);
+
+    const planPath = findPlanFile(projectPath, task.id);
+    const slugFromPlan = planPath ? derivePlanSlug(planPath, task.id) : null;
+    const slug = (slugFromPlan || createBranchSlug(task.task) || 'task').substring(0, 40);
+    const branchName = `${task.id}-${slug}`.substring(0, 100);
+
+    const worktreePath = getWorktreePath(projectPath, task.id);
+    const existing = findExistingWorktree(projectPath, worktreePath);
+    let worktreeStatus: 'created' | 'reused';
+
+    if (existing) {
+      worktreeStatus = 'reused';
+    } else if (fs.existsSync(worktreePath)) {
+      return { success: false, error: `Directory ${worktreePath} exists but is not a git worktree. Remove it manually.` };
+    } else {
+      try {
+        createWorktreeWithBranch(projectPath, worktreePath, branchName);
+        worktreeStatus = 'created';
+      } catch (e) {
+        return { success: false, error: `Failed to create worktree: ${e instanceof Error ? e.message : String(e)}` };
+      }
+    }
+
+    let copiedPlan: string | null = null;
+    let planWarning: string | null = null;
+    if (planPath) {
+      copiedPlan = copyPlanFile(planPath, worktreePath);
+      if (!copiedPlan) planWarning = `Could not copy plan file from ${planPath}`;
+    } else {
+      planWarning = `No plan file found at plans/${task.id}-*.md (continuing anyway)`;
+    }
+
+    if (!alreadyDoing) {
+      await sheetsClient.appendTaskNotes(rowIndex, `Claimed on branch ${branchName} at ${worktreePath}`);
+    }
+
+    const humanOutput = [
+      `Claimed task: ${task.id}`,
+      `  Task:     ${task.task}`,
+      `  Branch:   ${branchName}`,
+      `  Worktree: ${worktreePath} (${worktreeStatus})`,
+      `  Plan:     ${copiedPlan || '(none)'}`,
+      planWarning ? `  Warning:  ${planWarning}` : '',
+      '',
+      'Next steps:',
+      `  cd "${worktreePath}"`,
+      `  # Review plan: ${copiedPlan || '(no plan found)'}`,
+      `  # When done: sheets-claude done ${task.id} -m "Commit message"`,
+    ].filter(Boolean).join('\n');
+
+    return {
+      success: true,
+      data: {
+        id: task.id,
+        task: task.task,
+        branch: branchName,
+        worktreePath,
+        worktreeStatus,
+        planSource: planPath,
+        planCopied: copiedPlan,
+        planWarning,
+        stage: 'Doing',
+        message: humanOutput,
+      },
+    };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 async function cmdDone(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
   const taskId = positional[0];
   const commitMessage = typeof flags.message === 'string' ? flags.message : typeof flags.m === 'string' ? flags.m : undefined;
+  const skipTests = !!(flags['skip-tests']);
+  const skipHttpCheck = !!(flags['no-http-check']);
 
   if (!taskId) {
     return { success: false, error: 'Task ID required. Usage: sheets-claude done <id> --message "Commit message"' };
@@ -465,6 +747,21 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
       return { success: false, error: 'No uncommitted changes to commit.' };
     }
 
+    // --- Test gate: run tests BEFORE pushing ---
+    const testResult: TestRunResult = runTests({ cwd: process.cwd(), skip: skipTests });
+    if (testResult.ran && !testResult.passed) {
+      return {
+        success: false,
+        error: `Tests failed (${testResult.command}). Aborting before push.\n\n` +
+          `--- Output tail ---\n${testResult.output}\n\n` +
+          `Fix the failures and re-run, or pass --skip-tests to bypass.`,
+      };
+    }
+    if (!testResult.ran) {
+      console.error(`[sheets-claude] Skipping test gate: ${testResult.reason}`);
+    }
+
+    // --- Stage, commit, push ---
     const branchName = github.getCurrentBranch();
     github.stageAll();
     const commitSha = github.commit(commitMessage);
@@ -486,7 +783,7 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
 
     const pr = await github.createPullRequest(prTitle, prBody, branchName, undefined, draftFlag);
 
-    // Wait for preview
+    // --- Wait for preview ---
     let previewUrl: string | null = null;
     if (!flags['no-preview']) {
       const timeout = typeof flags.timeout === 'string' ? parseInt(flags.timeout) * 1000 : 300000;
@@ -494,12 +791,25 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
       previewUrl = deployment?.url || preview.generateVercelPreviewUrl(branchName);
     }
 
-    const notePrefix = isQuickfix ? 'Quickfix PR' : 'PR';
-    const draftSuffix = isQuickfix ? ' (draft)' : '';
-    await sheetsClient.appendTaskNotes(
-      rowIndex,
-      `${notePrefix} #${pr.number}${draftSuffix} created${previewUrl ? ` | Preview: ${previewUrl}` : ''}`
-    );
+    // --- HTTP-verify preview URL ---
+    let httpCheck: Awaited<ReturnType<PreviewClient['verifyPreviewHttp']>> | null = null;
+    if (previewUrl && !skipHttpCheck) {
+      console.error(`[sheets-claude] Verifying preview URL: ${previewUrl}`);
+      httpCheck = await preview.verifyPreviewHttp(previewUrl);
+      if (httpCheck.ok) {
+        console.error(`[sheets-claude] Preview OK: ${httpCheck.status}`);
+      } else {
+        console.error(`[sheets-claude] Preview FAILED after ${httpCheck.attempts} attempts: ${httpCheck.error || httpCheck.status}`);
+      }
+    }
+
+    // --- Update notes with full status ---
+    const noteParts = [`PR created: #${pr.number}`];
+    if (previewUrl) noteParts.push(`Preview: ${previewUrl}`);
+    if (httpCheck) noteParts.push(httpCheck.ok ? `HTTP OK (${httpCheck.status})` : `HTTP FAIL (${httpCheck.error || httpCheck.status})`);
+    if (testResult.ran) noteParts.push(`Tests: ${testResult.passed ? 'passed' : 'failed'}`);
+    if (testResult.skipped) noteParts.push('Tests: skipped (--skip-tests)');
+    await sheetsClient.appendTaskNotes(rowIndex, noteParts.join(' | '));
 
     return {
       success: true,
@@ -514,93 +824,9 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
           draft: draftFlag,
         },
         preview: previewUrl,
-        quickfix: isQuickfix,
-        message: `Created ${isQuickfix ? 'draft ' : ''}PR #${pr.number}${previewUrl ? ` - Preview: ${previewUrl}` : ''}`,
-      },
-    };
-  } catch (error) {
-    return { success: false, error: error instanceof Error ? error.message : String(error) };
-  }
-}
-
-async function cmdQuickfix(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
-  const description = positional.join(' ').trim();
-  if (!description) {
-    return { success: false, error: 'Description required. Usage: sheets-claude quickfix "Fix typo in hero copy"' };
-  }
-
-  try {
-    const { project, memberId: configMemberId } = getEffectiveConfig();
-    const memberId = typeof flags['member-id'] === 'string' ? flags['member-id'] : configMemberId;
-
-    if (!project?.sheet_url) {
-      return { success: false, error: 'No sheet URL configured.' };
-    }
-
-    const sheetsClient = new SheetsClient(project.sheet_url);
-    const taskId = sheetsClient.createTaskId();
-
-    // Always include quickfix tag, dedup case-insensitive
-    const userTags = typeof flags.tags === 'string'
-      ? flags.tags.split(',').map(t => t.trim()).filter(t => t.length > 0)
-      : [];
-    if (!userTags.some(t => t.toLowerCase() === 'quickfix')) {
-      userTags.push('quickfix');
-    }
-    const tags = userTags.join(',');
-
-    const priority = typeof flags.priority === 'string' ? flags.priority : 'P3';
-
-    await sheetsClient.appendTaskRow({
-      taskId,
-      task: description,
-      stage: '',
-      priority,
-      tags,
-    });
-
-    // Re-fetch to get ParsedTask with full data
-    const table = await sheetsClient.fetchViaGViz();
-    const tasks = parseTaskTable(table);
-    const task = findTask(tasks, taskId);
-
-    if (!task) {
-      return { success: false, error: `Task was created but could not be found. TaskID: ${taskId}` };
-    }
-
-    // Start the task on a new branch (shared helper)
-    const github = new GitHubClient();
-    const { branchName } = await startTaskOnBranch(sheetsClient, github, project, task, memberId);
-
-    const rowIndex = await sheetsClient.findRowByTaskId(taskId);
-    if (rowIndex) {
-      await sheetsClient.appendTaskNotes(rowIndex, 'Quickfix started - plan phase skipped.');
-    }
-
-    return {
-      success: true,
-      data: {
-        id: taskId,
-        task: description,
-        branch: branchName,
-        message: [
-          `Quickfix task created: ${taskId}`,
-          `Branch: ${branchName}`,
-          '',
-          'Next steps:',
-          '  1. Make your trivial change',
-          '  2. Run tests locally',
-          `  3. sheets-claude done ${taskId} -m "..."`,
-          '',
-          'The PR will be opened as DRAFT with quickfix: prefix.',
-          '',
-          'When is quickfix INAPPROPRIATE?',
-          '  - Multiple files (>3)',
-          '  - Business logic / state management',
-          '  - Security-related changes',
-          '  - DB migrations',
-          '  - >10 lines of code',
-        ].join('\n'),
+        httpCheck: httpCheck ? { ok: httpCheck.ok, status: httpCheck.status, attempts: httpCheck.attempts } : null,
+        tests: testResult.ran ? { passed: testResult.passed, command: testResult.command } : (testResult.skipped ? { skipped: true } : null),
+        message: `Created PR #${pr.number}${previewUrl ? ` - Preview: ${previewUrl}` : ''}`,
       },
     };
   } catch (error) {
@@ -651,6 +877,19 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
     await sheetsClient.updateTaskStage(rowIndex, 'Done');
     await sheetsClient.appendTaskNotes(rowIndex, `Completed. PR #${prNumber} merged.`);
 
+    // Archive plan files
+    let archiveInfo: PlanArchiveResult | undefined;
+    try {
+      archiveInfo = archivePlanFiles(task.id);
+    } catch (e) {
+      archiveInfo = {
+        moved: [],
+        alreadyArchived: [],
+        skipped: false,
+        warning: `Plan archival failed: ${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+
     // Switch back to main
     try {
       const defaultBranch = await github.getDefaultBranch();
@@ -667,7 +906,253 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
         task: task.task,
         pr: prNumber,
         stage: 'Done',
-        message: `Merged PR #${prNumber} and marked task done.`,
+        archivedPlans: archiveInfo?.moved || [],
+        alreadyArchivedPlans: archiveInfo?.alreadyArchived || [],
+        planWarning: archiveInfo?.warning,
+        message: buildMergeMessage(prNumber, archiveInfo),
+      },
+    };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function cmdValidatePlan(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const planPath = positional[0];
+  if (!planPath) {
+    return { success: false, error: 'Plan path required. Usage: sheets-claude validate-plan <path>' };
+  }
+
+  try {
+    const result = validatePlanFile(planPath, {
+      strict: !!flags.strict,
+      repoRoot: process.cwd(),
+    });
+
+    if (flags.json || flags.j) {
+      return { success: result.ok, data: result, error: result.ok ? undefined : 'Plan validation failed' };
+    }
+
+    return {
+      success: result.ok,
+      data: formatSingleResult(result),
+      error: result.ok ? undefined : 'Plan validation failed',
+    };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function cmdValidatePlans(flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const dir = typeof flags.dir === 'string' ? flags.dir : 'plans';
+
+  if (!fs.existsSync(dir)) {
+    return { success: false, error: `Directory "${dir}" does not exist.` };
+  }
+
+  const entries = fs.readdirSync(dir, { withFileTypes: true })
+    .filter(e => e.isFile() && e.name.endsWith('.md') && e.name !== '_template.md')
+    .map(e => path.join(dir, e.name));
+
+  if (entries.length === 0) {
+    return { success: true, data: `No plan files found in ${dir}/` };
+  }
+
+  const results = entries.map(p =>
+    validatePlanFile(p, { strict: !!flags.strict, repoRoot: process.cwd() })
+  );
+
+  const okCount = results.filter(r => r.ok).length;
+  const failCount = results.length - okCount;
+  const hasErrors = failCount > 0;
+
+  if (flags.json || flags.j) {
+    return {
+      success: !hasErrors,
+      data: {
+        results,
+        summary: { total: results.length, ok: okCount, failed: failCount },
+      },
+      error: hasErrors ? 'One or more plans failed validation' : undefined,
+    };
+  }
+
+  return {
+    success: !hasErrors,
+    data: formatAggregateResult(results),
+    error: hasErrors ? 'One or more plans failed validation' : undefined,
+  };
+}
+
+async function cmdCheckConflicts(flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const dirFlag = typeof flags.dir === 'string' ? flags.dir : 'plans';
+  const plansDir = path.isAbsolute(dirFlag) ? dirFlag : path.join(process.cwd(), dirFlag);
+
+  if (!fs.existsSync(plansDir)) {
+    return { success: false, error: `Plans directory not found: ${plansDir}` };
+  }
+
+  let report: ConflictReport;
+  try {
+    report = buildConflictReport(plansDir);
+  } catch (e) {
+    return { success: false, error: `Failed to scan plans: ${e instanceof Error ? e.message : String(e)}` };
+  }
+
+  if (flags.json || flags.j) {
+    return {
+      success: report.ok,
+      data: report,
+      error: report.ok ? undefined : `${report.conflicts.length} file conflict(s) found across ${report.scannedPlanCount} plans`,
+    };
+  }
+
+  // Human-readable
+  let out = `Scanned ${report.scannedPlanCount} plan file(s) in ${path.relative(process.cwd(), plansDir) || '.'}\n\n`;
+
+  if (report.plansWithoutFileSection.length > 0) {
+    out += `WARNING: ${report.plansWithoutFileSection.length} plan(s) without parseable "Files to Modify" section:\n`;
+    for (const p of report.plansWithoutFileSection) out += `  - ${p}\n`;
+    out += '\n';
+  }
+
+  if (report.conflicts.length === 0) {
+    out += 'No cross-plan conflicts detected. Safe to dispatch in parallel.\n';
+    return { success: true, data: out };
+  }
+
+  out += `CONFLICTS (${report.conflicts.length} file${report.conflicts.length === 1 ? '' : 's'}):\n\n`;
+  for (const c of report.conflicts) {
+    out += `  ${c.file}\n`;
+    for (const p of c.plans) out += `    - ${p.taskId ?? '(unknown task)'}  ${p.planFile}\n`;
+    out += '\n';
+  }
+  out += `Recommendation: sequence these plans rather than dispatching them in parallel.\n`;
+  return { success: false, error: out };
+}
+
+async function cmdRevert(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const taskId = positional[0];
+  if (!taskId) {
+    return { success: false, error: 'Task ID required. Usage: sheets-claude revert <id> [--pr <number>]' };
+  }
+
+  const projectConfig = loadProjectConfig();
+  if (!projectConfig?.sheet_url) {
+    return { success: false, error: 'No sheet URL configured.' };
+  }
+
+  try {
+    const sheetsClient = new SheetsClient(projectConfig.sheet_url);
+    const table = await sheetsClient.fetchViaGViz();
+    const tasks = parseTaskTable(table);
+    const task = findTask(tasks, taskId);
+
+    if (!task) {
+      return { success: false, error: `Task "${taskId}" not found.` };
+    }
+
+    const rowIndex = await sheetsClient.findRowByTaskId(task.id);
+    if (!rowIndex) {
+      return { success: false, error: `Could not find row for TaskID "${task.id}".` };
+    }
+
+    const github = new GitHubClient();
+
+    // Resolve PR number: --pr flag > notes extraction > GitHub search
+    let prNumber: number | undefined;
+
+    if (typeof flags.pr === 'string') {
+      prNumber = parseInt(flags.pr, 10);
+    }
+
+    if (!prNumber && task.notes) {
+      const prMatches = task.notes.match(/#(\d+)/g);
+      if (prMatches && prMatches.length > 0) {
+        const lastMatch = prMatches[prMatches.length - 1];
+        prNumber = parseInt(lastMatch.slice(1), 10);
+      }
+    }
+
+    if (!prNumber) {
+      const foundPr = await github.findPullRequestForTask(task.id);
+      if (foundPr) {
+        prNumber = foundPr.number;
+      }
+    }
+
+    if (!prNumber) {
+      return { success: false, error: `Could not determine PR for task "${task.id}". Use --pr <number> to specify.` };
+    }
+
+    const mergeSha = await github.getMergeCommitSha(prNumber);
+    if (!mergeSha) {
+      return { success: false, error: `PR #${prNumber} is not merged or has no merge commit SHA.` };
+    }
+
+    if (github.hasUncommittedChanges()) {
+      return { success: false, error: 'You have uncommitted changes. Commit or stash them first.' };
+    }
+
+    const revertBranch = `revert-${task.id}`;
+    const defaultBranch = await github.getDefaultBranch();
+
+    try {
+      await github.createBranch(revertBranch);
+    } catch (e) {
+      return { success: false, error: `Could not create branch "${revertBranch}". It may already exist. Error: ${e instanceof Error ? e.message : String(e)}` };
+    }
+
+    github.fetchRemote();
+    github.checkoutBranch(revertBranch);
+
+    const result = github.revertCommit(mergeSha, 1);
+
+    if (!result.success) {
+      if (result.conflict) {
+        github.abortRevert();
+      }
+      try { github.checkoutBranch(defaultBranch); } catch { /* ignore */ }
+      github.deleteLocalBranch(revertBranch);
+      try { await github.deleteRemoteBranch(revertBranch); } catch { /* ignore */ }
+
+      if (result.conflict) {
+        return {
+          success: false,
+          error: `Revert has conflicts. Resolve manually:\n  git checkout -b ${revertBranch} origin/${defaultBranch} && git revert ${mergeSha} --no-edit -m 1`,
+        };
+      }
+      return { success: false, error: `git revert failed: ${result.error}` };
+    }
+
+    github.push(revertBranch, true);
+
+    const revertPr = await github.createPullRequest(
+      `Revert: ${task.id}`,
+      `Reverts #${prNumber} (merge commit \`${mergeSha}\`).\n\n## Original Task\n\n${task.task}\n\n---\n_Task ID: ${task.id}_`,
+      revertBranch,
+      undefined,
+      true
+    );
+
+    await sheetsClient.updateTaskStage(rowIndex, 'Doing');
+    await sheetsClient.appendTaskNotes(
+      rowIndex,
+      `Reverted via PR #${revertPr.number}. Original PR #${prNumber} (merge ${mergeSha.slice(0, 7)}) rolled back.`
+    );
+
+    return {
+      success: true,
+      data: {
+        id: task.id,
+        task: task.task,
+        originalPr: prNumber,
+        mergeCommit: mergeSha.slice(0, 7),
+        revertPr: {
+          number: revertPr.number,
+          url: revertPr.url,
+        },
+        message: `Revert PR #${revertPr.number} created. Task "${task.id}" reopened as Doing.`,
       },
     };
   } catch (error) {
@@ -700,9 +1185,7 @@ COMMANDS:
   start <id>               Claim task and create feature branch
     --member-id <id>       Your member ID for tracking
 
-  quickfix <description>   Shortcut for trivial fixes (typos, one-liners)
-    --tags <tags>          Additional tags (quickfix tag is always added)
-    --priority <p>         Override priority (default: P3)
+  claim <id>               Full task pickup: mark Doing + create worktree + copy plan
     --member-id <id>       Your member ID for tracking
 
   done <id>                Complete task, push changes, create PR
@@ -710,10 +1193,32 @@ COMMANDS:
     --title <title>        PR title (defaults to commit message)
     --body <body>          PR body
     --no-preview           Don't wait for preview URL
+    --no-http-check        Skip HTTP verification of preview URL
+    --skip-tests           Skip the test gate (dangerous)
     --timeout <seconds>    Preview timeout (default: 300)
 
   merge <id> <pr-number>   Merge PR and mark task done
     --method <method>      Merge method: merge, squash, rebase (default: squash)
+
+  status                   Print project status report
+    --json, -j             Output as JSON
+    --no-write             Don't write to status.md
+
+  validate-plan <path>     Validate a plan file against the template
+    --strict               Also check Files Modified paths exist
+    --json                 Output as JSON
+
+  validate-plans           Validate all plans in plans/ directory
+    --dir <path>           Directory to scan (default: plans)
+    --strict               Also check Files Modified paths exist
+    --json                 Output as JSON
+
+  revert <id>              Revert a merged PR and reopen the task
+    --pr <number>          PR number (auto-detected from notes/GitHub if omitted)
+
+  check-conflicts          Detect overlapping "Files to Modify" across plans
+    --dir <path>           Plans directory (default: plans)
+    --json, -j             Output as JSON
 
   help                     Show this help
 
@@ -730,9 +1235,11 @@ EXAMPLES:
   sheets-claude create "Add user authentication" --priority P1
   sheets-claude update pepperoni-42069 --stage doing
   sheets-claude start pepperoni-42069
-  sheets-claude quickfix "Fix typo in hero copy"
+  sheets-claude claim pepperoni-42069
   sheets-claude done pepperoni-42069 --message "Implement auth flow"
   sheets-claude merge pepperoni-42069 123
+  sheets-claude revert pepperoni-42069
+  sheets-claude revert pepperoni-42069 --pr 123
 `);
 }
 
@@ -760,14 +1267,21 @@ export async function runCLI(args: string[]): Promise<void> {
 
     case 'update':
     case 'set':
-    case 'status':
       result = await cmdUpdate(positional, flags);
       break;
 
+    case 'status':
+    case 'report':
+      result = await cmdStatus(flags);
+      break;
+
     case 'start':
-    case 'claim':
     case 'begin':
       result = await cmdStart(positional, flags);
+      break;
+
+    case 'claim':
+      result = await cmdClaim(positional, flags);
       break;
 
     case 'done':
@@ -784,6 +1298,25 @@ export async function runCLI(args: string[]): Promise<void> {
     case 'merge':
     case 'close':
       result = await cmdMerge(positional, flags);
+      break;
+
+    case 'revert':
+    case 'rollback':
+      result = await cmdRevert(positional, flags);
+      break;
+
+    case 'validate-plan':
+      result = await cmdValidatePlan(positional, flags);
+      break;
+
+    case 'validate-plans':
+      result = await cmdValidatePlans(flags);
+      break;
+
+    case 'check-conflicts':
+    case 'conflicts':
+    case 'cc':
+      result = await cmdCheckConflicts(flags);
       break;
 
     case 'help':
