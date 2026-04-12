@@ -13,6 +13,7 @@ export interface SheetTask {
   leadId: string;
   notes: string;
   tags: string;
+  blockedBy: string;
 }
 
 export interface SheetColumn {
@@ -203,6 +204,7 @@ export class SheetsClient {
         leadId: getValue(columns.leadId),
         notes: getValue(columns.notes),
         tags: getValue(columns.tags),
+        blockedBy: getValue(columns.blockedBy),
       });
     }
 
@@ -246,6 +248,7 @@ export class SheetsClient {
       notes: -1,
       tags: -1,
       rowId: -1, // For =ROW() formula column to get actual sheet row numbers
+      blockedBy: -1, // For task dependencies
     };
 
     // Map of possible header names to our normalized column names
@@ -261,6 +264,8 @@ export class SheetsClient {
       ['tags', ['tags', 'tag', 'labels', 'label', 'category', 'categories', 'type']],
       // TaskID column for unique task identifiers
       ['rowId', ['taskid']],
+      // Blocked By column for task dependencies
+      ['blockedBy', ['blocked by', 'blockedby', 'blocked-by', 'blockers', 'depends on', 'dependencies', 'deps']],
     ];
 
     const rows = table.rows || [];
@@ -701,6 +706,7 @@ export class SheetsClient {
     leadId?: string;
     notes?: string;
     tags?: string;
+    blockedBy?: string;
   }): Promise<{ rowNumber: number; taskId: string }> {
     const client = await this.getClient();
     const spreadsheetId = this.getSpreadsheetId();
@@ -852,7 +858,8 @@ export class SheetsClient {
       columns.leadId,
       columns.notes,
       columns.tags,
-      columns.rowId
+      columns.rowId,
+      columns.blockedBy
     );
 
     const rowData: (string | null)[] = new Array(maxColIndex + 1).fill(null);
@@ -867,6 +874,7 @@ export class SheetsClient {
     if (columns.notes !== -1) rowData[columns.notes] = taskData.notes || '';
     if (columns.tags !== -1) rowData[columns.tags] = taskData.tags || '';
     if (columns.rowId !== -1) rowData[columns.rowId] = taskData.taskId;
+    if (columns.blockedBy !== -1) rowData[columns.blockedBy] = taskData.blockedBy || '';
 
     // Write data to the newly inserted row
     const writeRange = `${sheetName}!A${newRowNumber}`;
@@ -891,6 +899,108 @@ export class SheetsClient {
    */
   public createTaskId(): string {
     return this.generateTaskId();
+  }
+
+  /**
+   * Ensure the "Blocked By" column exists in the sheet.
+   * If it doesn't exist, creates it automatically (mirrors populateMissingTaskIds pattern).
+   * Returns whether the column was created.
+   */
+  async ensureBlockedByColumn(): Promise<{ columnCreated: boolean }> {
+    const client = await this.getClient();
+    const spreadsheetId = this.getSpreadsheetId();
+    const gid = this.getGid();
+
+    // Get sheet metadata
+    const sheetInfo = await client.spreadsheets.get({
+      spreadsheetId,
+      fields: 'sheets.properties',
+    });
+
+    let sheetName = 'Sheet1';
+    let sheetId = 0;
+    if (gid && sheetInfo.data.sheets) {
+      const sheet = sheetInfo.data.sheets.find(
+        s => s.properties?.sheetId?.toString() === gid
+      );
+      if (sheet?.properties?.title) {
+        sheetName = sheet.properties.title;
+      }
+      if (sheet?.properties?.sheetId !== undefined && sheet.properties.sheetId !== null) {
+        sheetId = sheet.properties.sheetId;
+      }
+    }
+
+    let table = await this.fetchViaGViz();
+    let columns = this.findColumns(table);
+
+    if (columns.blockedBy !== -1) {
+      return { columnCreated: false }; // Already exists
+    }
+
+    // Find the rightmost column used in the Tasks table
+    const usedColumnIndices = Object.values(columns).filter(idx => idx >= 0);
+    const maxColumnIndex = Math.max(...usedColumnIndices, 0);
+    const newColumnIndex = maxColumnIndex + 1;
+
+    // Insert a new column
+    await client.spreadsheets.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        requests: [
+          {
+            insertDimension: {
+              range: {
+                sheetId: sheetId,
+                dimension: 'COLUMNS',
+                startIndex: newColumnIndex,
+                endIndex: newColumnIndex + 1,
+              },
+              inheritFromBefore: true,
+            },
+          },
+        ],
+      },
+    });
+
+    // Find the Tasks table header row
+    const taskColLetter = this.columnIndexToLetter(columns.task);
+    const taskRange = `${sheetName}!${taskColLetter}:${taskColLetter}`;
+    const taskResponse = await client.spreadsheets.values.get({
+      spreadsheetId,
+      range: taskRange,
+    });
+    const taskValues = taskResponse.data.values || [];
+
+    let headerRowNum = 1;
+    for (let i = 0; i < taskValues.length; i++) {
+      const val = (taskValues[i]?.[0] || '').toString().trim().toLowerCase();
+      if (val === 'task' || val === 'tasks') {
+        headerRowNum = i + 1;
+        break;
+      }
+    }
+
+    // Write "Blocked By" header
+    const newColLetter = this.columnIndexToLetter(newColumnIndex);
+    await client.spreadsheets.values.update({
+      spreadsheetId,
+      range: `${sheetName}!${newColLetter}${headerRowNum}`,
+      valueInputOption: 'RAW',
+      requestBody: {
+        values: [['Blocked By']],
+      },
+    });
+
+    return { columnCreated: true };
+  }
+
+  /**
+   * Update the "Blocked By" cell for a task at the given row index.
+   * Value should be comma-separated TaskIDs or empty string to clear.
+   */
+  async updateTaskBlockedBy(rowIndex: number, blockedBy: string): Promise<void> {
+    await this.updateCell(rowIndex, 'blockedBy', blockedBy);
   }
 
   /**

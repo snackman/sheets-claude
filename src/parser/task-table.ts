@@ -19,6 +19,7 @@ export interface ParsedTask {
   leadId: string;
   notes: string;
   tags: string[];
+  blockedBy: string[];  // TaskIDs this task is blocked by
 }
 
 export interface TaskTableConfig {
@@ -45,6 +46,8 @@ const DEFAULT_COLUMN_MAPPINGS: [string, string[]][] = [
   ['tags', ['tags', 'tag', 'labels', 'label', 'category', 'categories', 'type']],
   // TaskID column for unique task identifiers
   ['rowId', ['taskid']],
+  // Blocked By column for task dependencies
+  ['blockedBy', ['blocked by', 'blockedby', 'blocked-by', 'blockers', 'depends on', 'dependencies', 'deps']],
 ];
 
 // Helper to get all column keys
@@ -364,6 +367,20 @@ function parseTags(tagStr: string): string[] {
     .filter(t => t.length > 0);
 }
 
+/**
+ * Parse blocked-by string into array of TaskIDs (comma or semicolon separated)
+ */
+function parseBlockedBy(blockedByStr: string): string[] {
+  if (!blockedByStr || blockedByStr.trim() === '') {
+    return [];
+  }
+
+  return blockedByStr
+    .split(/[,;]/)
+    .map(t => t.trim())
+    .filter(t => t.length > 0);
+}
+
 
 /**
  * Parse a GViz table into structured tasks
@@ -446,6 +463,7 @@ export function parseTaskTable(
     const due = getValue('due');
     const tags = getValue('tags');
     const stage = getValue('stage');
+    const blockedByRaw = getValue('blockedBy');
 
     // Get TaskID from the sheet (UUID format like "sc-xxx" or GAS-generated UUID)
     const taskIdValue = getValue('rowId');
@@ -467,6 +485,7 @@ export function parseTaskTable(
       leadId: getValue('leadId'),
       notes: getValue('notes'),
       tags: parseTags(tags),
+      blockedBy: parseBlockedBy(blockedByRaw),
     });
   }
 
@@ -527,4 +546,133 @@ export function findTask(
   // Try as partial task name match
   const lower = identifier.toLowerCase();
   return tasks.find(t => t.task.toLowerCase().includes(lower));
+}
+
+// ============================================================================
+// Dependency helpers
+// ============================================================================
+
+/** Stages considered "satisfied" — blockers in these stages don't block */
+const SATISFIED_STAGES = ['done', 'completed', 'finished', 'closed', 'skip', 'skipped'];
+
+/**
+ * Check if a task is currently blocked (has at least one active blocker)
+ */
+export function isTaskBlocked(task: ParsedTask, allTasks: ParsedTask[]): boolean {
+  return getActiveBlockers(task, allTasks).length > 0;
+}
+
+/**
+ * Get the list of active (unsatisfied) blocker tasks.
+ * A blocker is active unless its stage is Done/Skip or it doesn't exist in the sheet.
+ * Unknown blockers (IDs not found in the task list) are treated as active.
+ */
+export function getActiveBlockers(task: ParsedTask, allTasks: ParsedTask[]): string[] {
+  if (task.blockedBy.length === 0) return [];
+
+  const active: string[] = [];
+
+  for (const blockerId of task.blockedBy) {
+    const blocker = allTasks.find(t => t.id === blockerId);
+    if (!blocker) {
+      // Unknown blocker — treat as active (conservative)
+      active.push(blockerId);
+      continue;
+    }
+    if (!SATISFIED_STAGES.includes(blocker.stage.toLowerCase())) {
+      active.push(blockerId);
+    }
+  }
+
+  return active;
+}
+
+/**
+ * Get blocker IDs that don't correspond to any known task
+ */
+export function getUnknownBlockers(task: ParsedTask, allTasks: ParsedTask[]): string[] {
+  return task.blockedBy.filter(id => !allTasks.find(t => t.id === id));
+}
+
+/**
+ * Detect dependency cycles via DFS.
+ * Returns an array of cycles, where each cycle is an array of TaskIDs forming the loop.
+ * Example: [['A', 'B', 'A']] means A -> B -> A
+ */
+export function detectCycles(tasks: ParsedTask[]): string[][] {
+  const cycles: string[][] = [];
+  const visited = new Set<string>();
+  const inStack = new Set<string>();
+
+  // Build adjacency: task.id -> task.blockedBy (edges point from dependent to blocker)
+  // We want to detect cycles in the "blocked by" graph direction
+  const taskMap = new Map<string, ParsedTask>();
+  for (const t of tasks) {
+    taskMap.set(t.id, t);
+  }
+
+  function dfs(taskId: string, path: string[]): void {
+    if (inStack.has(taskId)) {
+      // Found a cycle — extract the cycle portion from path
+      const cycleStart = path.indexOf(taskId);
+      if (cycleStart !== -1) {
+        cycles.push([...path.slice(cycleStart), taskId]);
+      }
+      return;
+    }
+
+    if (visited.has(taskId)) return;
+
+    visited.add(taskId);
+    inStack.add(taskId);
+    path.push(taskId);
+
+    const task = taskMap.get(taskId);
+    if (task) {
+      for (const blockerId of task.blockedBy) {
+        dfs(blockerId, path);
+      }
+    }
+
+    path.pop();
+    inStack.delete(taskId);
+  }
+
+  for (const task of tasks) {
+    if (!visited.has(task.id)) {
+      dfs(task.id, []);
+    }
+  }
+
+  return cycles;
+}
+
+/**
+ * Find tasks that become unblocked when the given task is marked as done/skip.
+ * Returns TaskIDs of newly unblocked tasks.
+ */
+export function findNewlyUnblockedTasks(
+  completedTaskId: string,
+  allTasks: ParsedTask[]
+): string[] {
+  const unblocked: string[] = [];
+
+  for (const task of allTasks) {
+    // Skip if this task doesn't depend on the completed task
+    if (!task.blockedBy.includes(completedTaskId)) continue;
+
+    // Check if all other blockers are also satisfied
+    const remainingActiveBlockers = task.blockedBy.filter(blockerId => {
+      if (blockerId === completedTaskId) return false; // This one is now done
+      const blocker = allTasks.find(t => t.id === blockerId);
+      if (!blocker) return true; // Unknown blockers still active
+      return !SATISFIED_STAGES.includes(blocker.stage.toLowerCase());
+    });
+
+    if (remainingActiveBlockers.length === 0) {
+      unblocked.push(task.id);
+    }
+  }
+
+  return unblocked;
 }
