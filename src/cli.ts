@@ -17,6 +17,7 @@ import { PreviewClient } from './clients/preview.js';
 import { parseTaskTable, findTask, ParsedTask } from './parser/task-table.js';
 import { loadProjectConfig, getEffectiveConfig } from './config.js';
 import { normalizeStage } from './tools/update-status.js';
+import { cmdAgentStart, cmdHeartbeat, cmdAgentStop, cmdAgents, cmdCheckStale } from './commands/heartbeat.js';
 
 // ============================================================================
 // Types
@@ -586,6 +587,30 @@ COMMANDS:
   merge <id> <pr-number>   Merge PR and mark task done
     --method <method>      Merge method: merge, squash, rebase (default: squash)
 
+  agent-start <taskId>     Register a new agent for a task
+    --branch <name>        Branch the agent is working on
+    --worktree <path>      Worktree path
+    --status <status>      Initial status (default: starting)
+    --notes <text>         Notes
+
+  heartbeat <taskId>       Send a heartbeat for an active agent
+    --status <status>      Update agent status
+    --notes <text>         Update notes
+    --branch <name>        Update branch
+    --pr <number>          Update PR number
+    --auto-start           Auto-register if agent not found
+
+  agent-stop <taskId>      Unregister an agent
+
+  agents                   List all active agents
+    --json, -j             Output as JSON
+    --update-status-md     Update status.md with active agents table
+
+  check-stale              Find stuck/stale agents
+    --threshold <dur>      Stale threshold (default: 30m). Format: 30m, 2h, 90s
+    --cleanup              Print suggested cleanup commands
+    --json, -j             Output as JSON
+
   help                     Show this help
 
 CONFIGURATION:
@@ -649,6 +674,26 @@ export async function runCLI(args: string[]): Promise<void> {
     case 'merge':
     case 'close':
       result = await cmdMerge(positional, flags);
+      break;
+
+    case 'agent-start':
+      result = await cmdAgentStart(positional, flags);
+      break;
+
+    case 'heartbeat':
+      result = await cmdHeartbeat(positional, flags);
+      break;
+
+    case 'agent-stop':
+      result = await cmdAgentStop(positional, flags);
+      break;
+
+    case 'agents':
+      result = await cmdAgents(positional, flags);
+      break;
+
+    case 'check-stale':
+      result = await cmdCheckStale(positional, flags);
       break;
 
     case 'help':
