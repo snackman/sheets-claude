@@ -18,7 +18,7 @@ import { GitHubClient } from './clients/github.js';
 import { PreviewClient } from './clients/preview.js';
 import { parseTaskTable, findTask, ParsedTask } from './parser/task-table.js';
 import { loadProjectConfig, getEffectiveConfig } from './config.js';
-import { normalizeStage } from './tools/update-status.js';
+import { normalizeStage } from './parser/stages.js';
 import { buildConflictReport, ConflictReport } from './validators/plan-conflicts.js';
 
 // ============================================================================
