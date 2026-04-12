@@ -291,6 +291,57 @@ function copyPlanFile(planSrc: string, worktreePath: string): string | null {
 }
 
 // ============================================================================
+// Shared Helpers
+// ============================================================================
+
+/**
+ * Start a task on a new branch. Shared by cmdStart and cmdQuickfix.
+ * Returns the branch name on success, or throws on failure.
+ */
+async function startTaskOnBranch(
+  sheetsClient: SheetsClient,
+  github: GitHubClient,
+  project: { branch_prefix?: string },
+  task: ParsedTask,
+  memberId?: string
+): Promise<{ branchName: string }> {
+  const branchPrefix = project.branch_prefix || 'task/';
+  const slug = createBranchSlug(task.task);
+  const branchName = `${branchPrefix}${task.id}-${slug}`.substring(0, 100);
+
+  if (github.hasUncommittedChanges()) {
+    throw new Error('You have uncommitted changes. Commit or stash them first.');
+  }
+
+  github.fetchRemote();
+
+  try {
+    await github.createBranch(branchName);
+    github.fetchRemote();
+    github.checkoutBranch(branchName);
+  } catch {
+    try {
+      github.checkoutBranch(branchName, true);
+    } catch (e) {
+      throw new Error(`Error creating branch: ${e}`);
+    }
+  }
+
+  const rowIndex = await sheetsClient.findRowByTaskId(task.id);
+  if (!rowIndex) {
+    throw new Error(`Could not find row for TaskID "${task.id}".`);
+  }
+
+  await sheetsClient.updateTaskStage(rowIndex, 'Doing');
+  if (memberId) {
+    await sheetsClient.updateTaskLeadId(rowIndex, memberId);
+  }
+  await sheetsClient.appendTaskNotes(rowIndex, `Started work on branch: ${branchName}`);
+
+  return { branchName };
+}
+
+// ============================================================================
 // Commands
 // ============================================================================
 
@@ -536,41 +587,8 @@ async function cmdStart(positional: string[], flags: Record<string, string | boo
       return { success: false, error: `Task "${task.task}" is already in progress.` };
     }
 
-    // Create branch
-    const branchPrefix = project.branch_prefix || 'task/';
-    const slug = createBranchSlug(task.task);
-    const branchName = `${branchPrefix}${task.id}-${slug}`.substring(0, 100);
-
     const github = new GitHubClient();
-
-    if (github.hasUncommittedChanges()) {
-      return { success: false, error: 'You have uncommitted changes. Commit or stash them first.' };
-    }
-
-    github.fetchRemote();
-
-    try {
-      await github.createBranch(branchName);
-      github.fetchRemote();
-      github.checkoutBranch(branchName);
-    } catch {
-      try {
-        github.checkoutBranch(branchName, true);
-      } catch (e) {
-        return { success: false, error: `Error creating branch: ${e}` };
-      }
-    }
-
-    const rowIndex = await sheetsClient.findRowByTaskId(task.id);
-    if (!rowIndex) {
-      return { success: false, error: `Could not find row for TaskID "${task.id}".` };
-    }
-
-    await sheetsClient.updateTaskStage(rowIndex, 'Doing');
-    if (memberId) {
-      await sheetsClient.updateTaskLeadId(rowIndex, memberId);
-    }
-    await sheetsClient.appendTaskNotes(rowIndex, `Started work on branch: ${branchName}`);
+    const { branchName } = await startTaskOnBranch(sheetsClient, github, project, task, memberId);
 
     return {
       success: true,
@@ -710,6 +728,13 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
       return { success: false, error: `Task "${taskId}" not found.` };
     }
 
+    // Detect quickfix tasks
+    const isQuickfix = task.tags?.includes('quickfix') || false;
+
+    if (isQuickfix && (flags['skip-tests'] === true)) {
+      return { success: false, error: 'Cannot --skip-tests on a quickfix task. Tests must pass.' };
+    }
+
     const rowIndex = await sheetsClient.findRowByTaskId(task.id);
     if (!rowIndex) {
       return { success: false, error: `Could not find row for TaskID "${task.id}".` };
@@ -742,12 +767,21 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
     const commitSha = github.commit(commitMessage);
     github.push(branchName, true);
 
-    const prTitle = typeof flags.title === 'string' ? flags.title : commitMessage;
-    const prBody = typeof flags.body === 'string'
+    // Build PR title and body, with quickfix modifications
+    let prTitle = typeof flags.title === 'string' ? flags.title : commitMessage;
+    let prBody = typeof flags.body === 'string'
       ? flags.body
       : `## Task\n\n${task.task}\n\n## Changes\n\n${commitMessage}\n\n---\n_Task ID: ${task.id}_`;
+    const draftFlag = isQuickfix;
 
-    const pr = await github.createPullRequest(prTitle, prBody, branchName);
+    if (isQuickfix) {
+      if (!prTitle.toLowerCase().startsWith('quickfix:')) {
+        prTitle = `quickfix: ${prTitle}`;
+      }
+      prBody = `> **Quickfix** - Trivial change, plan phase skipped per sheets-claude quickfix workflow.\n> Safety: worktree + draft PR + Vercel preview + test gate still enforced.\n\n${prBody}`;
+    }
+
+    const pr = await github.createPullRequest(prTitle, prBody, branchName, undefined, draftFlag);
 
     // --- Wait for preview ---
     let previewUrl: string | null = null;
@@ -787,11 +821,94 @@ async function cmdDone(positional: string[], flags: Record<string, string | bool
         pr: {
           number: pr.number,
           url: pr.url,
+          draft: draftFlag,
         },
         preview: previewUrl,
         httpCheck: httpCheck ? { ok: httpCheck.ok, status: httpCheck.status, attempts: httpCheck.attempts } : null,
         tests: testResult.ran ? { passed: testResult.passed, command: testResult.command } : (testResult.skipped ? { skipped: true } : null),
         message: `Created PR #${pr.number}${previewUrl ? ` - Preview: ${previewUrl}` : ''}`,
+      },
+    };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function cmdQuickfix(positional: string[], flags: Record<string, string | boolean>): Promise<CLIResult> {
+  const description = positional.join(' ').trim();
+  if (!description) {
+    return { success: false, error: 'Description required. Usage: sheets-claude quickfix "Fix typo in hero copy"' };
+  }
+
+  try {
+    const { project, memberId: configMemberId } = getEffectiveConfig();
+    const memberId = typeof flags['member-id'] === 'string' ? flags['member-id'] : configMemberId;
+
+    if (!project?.sheet_url) {
+      return { success: false, error: 'No sheet URL configured.' };
+    }
+
+    const sheetsClient = new SheetsClient(project.sheet_url);
+    const taskId = sheetsClient.createTaskId();
+
+    const userTags = typeof flags.tags === 'string'
+      ? flags.tags.split(',').map(t => t.trim()).filter(t => t.length > 0)
+      : [];
+    if (!userTags.some(t => t.toLowerCase() === 'quickfix')) {
+      userTags.push('quickfix');
+    }
+    const tags = userTags.join(',');
+
+    const priority = typeof flags.priority === 'string' ? flags.priority : 'P3';
+
+    await sheetsClient.appendTaskRow({
+      taskId,
+      task: description,
+      stage: '',
+      priority,
+      tags,
+    });
+
+    const table = await sheetsClient.fetchViaGViz();
+    const tasks = parseTaskTable(table);
+    const task = findTask(tasks, taskId);
+
+    if (!task) {
+      return { success: false, error: `Task was created but could not be found. TaskID: ${taskId}` };
+    }
+
+    const github = new GitHubClient();
+    const { branchName } = await startTaskOnBranch(sheetsClient, github, project, task, memberId);
+
+    const rowIndex = await sheetsClient.findRowByTaskId(taskId);
+    if (rowIndex) {
+      await sheetsClient.appendTaskNotes(rowIndex, 'Quickfix started - plan phase skipped.');
+    }
+
+    return {
+      success: true,
+      data: {
+        id: taskId,
+        task: description,
+        branch: branchName,
+        message: [
+          `Quickfix task created: ${taskId}`,
+          `Branch: ${branchName}`,
+          '',
+          'Next steps:',
+          '  1. Make your trivial change',
+          '  2. Run tests locally',
+          `  3. sheets-claude done ${taskId} -m "..."`,
+          '',
+          'The PR will be opened as DRAFT with quickfix: prefix.',
+          '',
+          'When is quickfix INAPPROPRIATE?',
+          '  - Multiple files (>3)',
+          '  - Business logic / state management',
+          '  - Security-related changes',
+          '  - DB migrations',
+          '  - >10 lines of code',
+        ].join('\n'),
       },
     };
   } catch (error) {
@@ -1253,6 +1370,11 @@ export async function runCLI(args: string[]): Promise<void> {
     case 'complete':
     case 'finish':
       result = await cmdDone(positional, flags);
+      break;
+
+    case 'quickfix':
+    case 'qf':
+      result = await cmdQuickfix(positional, flags);
       break;
 
     case 'merge':
