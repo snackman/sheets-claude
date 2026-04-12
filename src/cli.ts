@@ -11,6 +11,9 @@
  *   merge <id> <pr> [--method]       Merge PR and mark done
  */
 
+import * as fs from 'fs';
+import * as path from 'path';
+import { execSync } from 'child_process';
 import { SheetsClient } from './clients/sheets.js';
 import { GitHubClient } from './clients/github.js';
 import { PreviewClient } from './clients/preview.js';
@@ -101,6 +104,100 @@ function createBranchSlug(taskName: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
     .substring(0, 40);
+}
+
+interface PlanArchiveResult {
+  moved: string[];
+  alreadyArchived: string[];
+  skipped: boolean;
+  warning?: string;
+}
+
+function archivePlanFiles(taskId: string): PlanArchiveResult {
+  const result: PlanArchiveResult = { moved: [], alreadyArchived: [], skipped: false };
+  const cwd = process.cwd();
+  const plansDir = path.join(cwd, 'plans');
+  const doneDir = path.join(plansDir, 'done');
+
+  if (!fs.existsSync(plansDir)) {
+    result.skipped = true;
+    return result;
+  }
+
+  let activeMatches: string[] = [];
+  try {
+    activeMatches = fs.readdirSync(plansDir).filter((name) => {
+      if (!name.endsWith('.md')) return false;
+      return name === `${taskId}.md` || name.startsWith(`${taskId}-`);
+    });
+  } catch (e) {
+    result.warning = `Could not read plans/ directory: ${e instanceof Error ? e.message : String(e)}`;
+    return result;
+  }
+
+  let archivedMatches: string[] = [];
+  if (fs.existsSync(doneDir)) {
+    try {
+      archivedMatches = fs.readdirSync(doneDir).filter((name) => {
+        if (!name.endsWith('.md')) return false;
+        return name === `${taskId}.md` || name.startsWith(`${taskId}-`);
+      });
+    } catch { /* non-fatal */ }
+  }
+
+  if (activeMatches.length === 0) {
+    if (archivedMatches.length > 0) {
+      result.alreadyArchived = archivedMatches.map((n) => path.posix.join('plans', 'done', n));
+      return result;
+    }
+    result.warning = `No plan file found for task ${taskId} (looked for plans/${taskId}-*.md).`;
+    return result;
+  }
+
+  if (!fs.existsSync(doneDir)) {
+    try {
+      fs.mkdirSync(doneDir, { recursive: true });
+    } catch (e) {
+      result.warning = `Could not create plans/done/: ${e instanceof Error ? e.message : String(e)}`;
+      return result;
+    }
+  }
+
+  for (const fileName of activeMatches) {
+    const src = path.posix.join('plans', fileName);
+    const dest = path.posix.join('plans', 'done', fileName);
+
+    try {
+      execSync(`git mv -f "${src}" "${dest}"`, {
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      result.moved.push(dest);
+    } catch {
+      try {
+        fs.renameSync(path.join(cwd, src), path.join(cwd, dest));
+        result.moved.push(dest);
+      } catch (e2) {
+        const msg = e2 instanceof Error ? e2.message : String(e2);
+        result.warning = (result.warning ? result.warning + '; ' : '') + `Failed to move ${src}: ${msg}`;
+      }
+    }
+  }
+
+  return result;
+}
+
+function buildMergeMessage(prNumber: number, archive?: PlanArchiveResult): string {
+  let msg = `Merged PR #${prNumber} and marked task done.`;
+  if (archive?.moved.length) {
+    msg += ` Archived ${archive.moved.length} plan file${archive.moved.length > 1 ? 's' : ''}.`;
+  } else if (archive?.alreadyArchived.length) {
+    msg += ` Plan already archived.`;
+  } else if (archive?.warning) {
+    msg += ` (Plan archive warning: ${archive.warning})`;
+  }
+  return msg;
 }
 
 // ============================================================================
@@ -527,6 +624,19 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
     await sheetsClient.updateTaskStage(rowIndex, 'Done');
     await sheetsClient.appendTaskNotes(rowIndex, `Completed. PR #${prNumber} merged.`);
 
+    // Archive plan files
+    let archiveInfo: PlanArchiveResult | undefined;
+    try {
+      archiveInfo = archivePlanFiles(task.id);
+    } catch (e) {
+      archiveInfo = {
+        moved: [],
+        alreadyArchived: [],
+        skipped: false,
+        warning: `Plan archival failed: ${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+
     // Switch back to main
     try {
       const defaultBranch = await github.getDefaultBranch();
@@ -543,7 +653,10 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
         task: task.task,
         pr: prNumber,
         stage: 'Done',
-        message: `Merged PR #${prNumber} and marked task done.`,
+        archivedPlans: archiveInfo?.moved || [],
+        alreadyArchivedPlans: archiveInfo?.alreadyArchived || [],
+        planWarning: archiveInfo?.warning,
+        message: buildMergeMessage(prNumber, archiveInfo),
       },
     };
   } catch (error) {
