@@ -26,6 +26,8 @@ import { normalizeStage } from './parser/stages.js';
 import { validatePlanFile, formatSingleResult, formatAggregateResult } from './validators/plan.js';
 import { buildConflictReport, ConflictReport } from './validators/plan-conflicts.js';
 import { cmdStatus } from './commands/status.js';
+import { buildMergeMetric, captureAndPersistMetric, type CaptureMetricResult } from './metrics.js';
+import { cmdMetrics } from './commands/metrics.js';
 
 // ============================================================================
 // Types
@@ -194,7 +196,7 @@ function archivePlanFiles(taskId: string): PlanArchiveResult {
   return result;
 }
 
-function buildMergeMessage(prNumber: number, archive?: PlanArchiveResult): string {
+function buildMergeMessage(prNumber: number, archive?: PlanArchiveResult, metric?: CaptureMetricResult | null): string {
   let msg = `Merged PR #${prNumber} and marked task done.`;
   if (archive?.moved.length) {
     msg += ` Archived ${archive.moved.length} plan file${archive.moved.length > 1 ? 's' : ''}.`;
@@ -202,6 +204,11 @@ function buildMergeMessage(prNumber: number, archive?: PlanArchiveResult): strin
     msg += ` Plan already archived.`;
   } else if (archive?.warning) {
     msg += ` (Plan archive warning: ${archive.warning})`;
+  }
+  if (metric?.written && metric.metric) {
+    const m = metric.metric;
+    const cycle = m.doingDurationHuman ? ` cycle ${m.doingDurationHuman},` : '';
+    msg += ` Metrics:${cycle} +${m.additions ?? 0}/-${m.deletions ?? 0} across ${m.changedFiles ?? 0} files.`;
   }
   return msg;
 }
@@ -959,6 +966,26 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
     await sheetsClient.updateTaskStage(rowIndex, 'Done');
     await sheetsClient.appendTaskNotes(rowIndex, `Completed. PR #${prNumber} merged.`);
 
+    // --- BEGIN metrics capture (non-fatal) ---
+    let metricResult: CaptureMetricResult | null = null;
+    try {
+      const prWithStats = await github.getPullRequestWithStats(prNumber);
+      const metric = buildMergeMetric({
+        taskId: task.id,
+        taskTitle: task.task,
+        pr: prWithStats,
+        notes: task.notes,
+      });
+      metricResult = captureAndPersistMetric(metric, { cwd: process.cwd() });
+    } catch (e) {
+      metricResult = {
+        metric: null,
+        warnings: [`Metric capture failed: ${e instanceof Error ? e.message : String(e)}`],
+        jsonPath: '', mdPath: '', written: false,
+      };
+    }
+    // --- END metrics capture ---
+
     // Archive plan files
     let archiveInfo: PlanArchiveResult | undefined;
     try {
@@ -981,7 +1008,7 @@ async function cmdMerge(positional: string[], flags: Record<string, string | boo
       // Non-fatal
     }
 
-    const message = buildMergeMessage(prNumber, metricResult);
+    const message = buildMergeMessage(prNumber, archiveInfo, metricResult);
 
     // Surface metric warnings (non-fatal)
     if (metricResult?.warnings.length) {
@@ -1251,16 +1278,6 @@ async function cmdRevert(positional: string[], flags: Record<string, string | bo
   }
 }
 
-function buildMergeMessage(prNumber: number, metric?: CaptureMetricResult | null): string {
-  let msg = `Merged PR #${prNumber} and marked task done.`;
-  if (metric?.written && metric.metric) {
-    const m = metric.metric;
-    const cycle = m.doingDurationHuman ? ` cycle ${m.doingDurationHuman},` : '';
-    msg += ` Metrics:${cycle} +${m.additions ?? 0}/-${m.deletions ?? 0} across ${m.changedFiles ?? 0} files.`;
-  }
-  return msg;
-}
-
 function showHelp(): void {
   console.log(`
 sheets-claude - Task management via Google Sheets
@@ -1418,6 +1435,11 @@ export async function runCLI(args: string[]): Promise<void> {
     case 'conflicts':
     case 'cc':
       result = await cmdCheckConflicts(flags);
+      break;
+
+    case 'metrics':
+    case 'stats':
+      result = await cmdMetrics(positional, flags);
       break;
 
     case 'help':
